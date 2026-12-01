@@ -5,6 +5,7 @@ use super::widgets::{
 };
 use super::{Act, Action};
 use adw::prelude::*;
+use patrak::dayplan::clock;
 use patrak::db::Kind;
 use patrak::habits::{HabitStatus, Unit};
 use patrak::progress::{Snapshot, fmt_duration, item_status, short_title, streak_text};
@@ -165,6 +166,15 @@ impl TodayPage {
         {
             list.append(&project_row(status, &project_summary(status)));
         }
+        if let Some(day) = snap.day_plan.as_ref().filter(|d| d.has_goal()) {
+            list.append(&goal_row(
+                "Day plan",
+                &day.progress_text(),
+                day.share(),
+                day.met(),
+                None,
+            ));
+        }
         if list.first_child().is_none() {
             list.append(&placeholder_row(
                 "No daily goals. Set minutes or pages with the pencil button, or add a habit.",
@@ -181,6 +191,31 @@ impl TodayPage {
     fn update_next(&self, snap: &Snapshot) {
         let (act, list) = (&self.act, &self.next_list);
         list.remove_all();
+        if let Some(day) = &snap.day_plan
+            && let Some(b) = day.current()
+        {
+            let mut subtitle = format!(
+                "{} until {}  ·  {} min left",
+                b.day.block.kind.label(),
+                clock(b.slot.end),
+                b.left(patrak::config::now())
+            );
+            if let Some(next) = day.blocks.get(b.ord + 1) {
+                subtitle.push_str(&format!(
+                    "  ·  then {}",
+                    isolate(&snap.block_title(&next.day))
+                ));
+            }
+            let r = row(&snap.block_title(&b.day), &subtitle);
+            r.add_prefix(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
+            r.add_suffix(&icon_button(
+                "media-skip-forward-symbolic",
+                "Next block now",
+                act,
+                || Action::PlanNext,
+            ));
+            list.append(&r);
+        }
         match snap.current_course() {
             Some(course) => {
                 let start = course.next.unwrap_or(0);

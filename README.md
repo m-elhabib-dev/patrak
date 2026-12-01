@@ -63,8 +63,9 @@ There are two daily goals: minutes of video (`daily_goal_minutes`, 60 by default
 
 - Change them with the pencil button next to **Goals** on the Today page, or in Preferences.
 - Card review time counts toward the minutes goal.
-- Each [habit](#habits), and each [project](#projects) with a goal, is a goal too. The Today page
-  lists every goal in one place, with how many are done.
+- Each [habit](#habits), each [project](#projects) with a goal, and today's
+  [day plan](#day-plan) is a goal too. The Today page lists every goal in one place, with how
+  many are done.
 - A day counts toward your streak, and shows green in the heatmap, only when every goal is met.
 - Set a goal to 0 to turn it off, for example to track only videos.
 - On a [holiday](#holidays) every goal is off.
@@ -115,12 +116,76 @@ patrak projects          # every project: today's commits, streak, last commit
 patrak project patrak 3  # set a project's daily goal; 0 turns it off
 ```
 
+## Day plan
+
+Split the day into blocks of study, work and free time on the **Plan** page, for example an hour of
+a course, an hour off, an hour of a book, and so on, ending with two hours of video editing.
+
+- **Plans.** A plan is a reusable template: a start time and a list of blocks. Make one with
+  **New Plan** in the list button on the Plan page. The plan marked **Use every day** is copied to
+  each new day. Pick another for today with **Use Today**, or change only today's blocks with the
+  pencil button.
+- **Blocks.** Each block has a kind (study, work or free time), what it's spent on, an optional
+  name and a length. A block can follow a course, a book, a project, a habit, or nothing.
+  **Most needed** picks, when the block starts, a course with a deadline that still needs time
+  today. Without one, it picks the course or book from the day's other blocks with the least time
+  today.
+- **Times.** Times follow from the start and the blocks' lengths. They move only when you
+  change them:
+  - **Start Now** starts the first block now.
+  - **Next** ends the running block now.
+  - **+** adds 15 minutes.
+  - **Skip** skips a block.
+  - The alarm button gives a block a fixed start, such as recording at 22:30, whatever came
+    before it.
+  - Times after midnight belong to the same day, until `day_starts_at`.
+- **Followed blocks.** A study or work block is followed when ¾ of it went to what it's for:
+  - a course: mpv watch time during the block;
+  - a book: minutes the book was open in zathura during the block;
+  - a project: a commit during the block;
+  - a habit or nothing: the minutes you log on it. Logging a habit block also adds them to the
+    habit.
+- **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
+  never counts. On a holiday the plan isn't a goal.
+
+```sh
+patrak plan              today's blocks
+patrak plan start [HH:MM]
+patrak plan next         # or: skip
+patrak plan extend [15]  # negative shortens the block
+patrak plan done [min]   # log a habit block or a block without a target
+patrak plan use <name>   # use another plan today
+patrak plan templates
+```
+
+### Waybar
+
+`patrak bar` keeps printing the current block for a waybar `custom` module, and when a block
+starts it sends a notification with a sound. The notification's buttons are **Keep going +15 min**
+(on the block before) and **Skip this block**. The bar syncs every minute, so book blocks see the
+time zathura is open even when the window is closed.
+
+```jsonc
+"custom/patrak": {
+    "exec": "~/.cargo/bin/patrak bar",
+    "return-type": "json",
+    "restart-interval": 10,
+    "on-click": "~/.cargo/bin/patrak gui --page plan",
+    "on-click-right": "~/.cargo/bin/patrak plan next",
+    "on-scroll-up": "~/.cargo/bin/patrak plan extend 5",
+    "on-scroll-down": "~/.cargo/bin/patrak plan extend -5"
+}
+```
+
+Add `"custom/patrak"` to one of the module lists. The module's class is `study`, `work`, `free`,
+or `waiting` (before the first block), so `#custom-patrak.study` and the others can be styled.
+
 ## Holidays
 
 There's no fixed schedule of days off. To make today a holiday, press the sun button in the header
 bar (or Ctrl+H), or run `patrak holiday`. Press it again to make today a study day again.
 
-- Every goal is off for the day: minutes, pages, habits and project commits. Anything you still
+- Every goal is off for the day: minutes, pages, habits, project commits and the day plan. Anything you still
   do is recorded as usual.
 - A holiday neither breaks your streak nor adds to it. With Monday met, Tuesday a holiday and
   Wednesday met, the streak is 2 days. The same goes for each habit's and project's streak.
@@ -202,7 +267,7 @@ A: Every future leader has them.
 ## CLI
 
 ```
-patrak                   open the window (patrak gui --page stats opens a specific page)
+patrak                   open the window (patrak gui --page plan opens a specific page)
 patrak today             minutes and pages vs goals, streak, next lecture
 patrak status [course]   all courses and books, or one course's lectures and chapters
 patrak play [query]      play a course in mpv from the next lecture; mpv moves on to the next one by itself
@@ -218,6 +283,8 @@ patrak habit <h> [n]     log a habit: n sets today's amount, +n or -n changes it
 patrak projects          git projects: today's commits against each goal
 patrak project <p> [n]   show a project, or set its daily goal in commits
 patrak holiday [on|off]  make today a holiday (goals off, streak kept), or toggle it
+patrak plan [start|next|skip|extend|done|use|templates]   today's day plan
+patrak bar               the current plan block for waybar (runs until stopped)
 patrak stats             heatmap, streaks, weekly totals
 patrak sync -v           rescan and show what changed
 ```

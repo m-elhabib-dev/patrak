@@ -79,6 +79,7 @@ pub fn sync(conn: &mut Connection, cfg: &Config, paths: &Paths) -> Result<Report
         };
         if ev.watched > 0.0 {
             db::add_daily(&tx, cfg.day_of(ev.ts), item.id, ev.watched, 0)?;
+            db::log_watch(&tx, ev.ts, item.id, ev.watched)?;
             report.changes.push(format!(
                 "watched  {} {}",
                 fmt_duration(ev.watched),
@@ -147,6 +148,16 @@ pub fn sync(conn: &mut Connection, cfg: &Config, paths: &Paths) -> Result<Report
         item.position_ts = entry.ts;
     }
 
+    // Books open in zathura right now, for day plan blocks: zathura only saves the page on close.
+    let now = config::now();
+    for file in zathura::open_files() {
+        if let Some(id) = index.find(&file.to_string_lossy())
+            && items.get(&id).is_some_and(|i| i.kind == Kind::Book)
+        {
+            db::log_reading(&tx, now, id)?;
+        }
+    }
+
     for item in items.values_mut().filter(|i| !i.is_done()) {
         let done = match item.kind {
             Kind::Video => item
@@ -185,6 +196,7 @@ pub fn sync(conn: &mut Connection, cfg: &Config, paths: &Paths) -> Result<Report
         .filter(|p| p.extension().is_some_and(|e| e == "md"))
         .collect();
     report.new_cards = review::sync_cards(&tx, &notes, cfg.today())?;
+    crate::dayplan::ensure_day(&tx, cfg, cfg.today())?;
     if report.new_cards > 0 {
         report
             .changes

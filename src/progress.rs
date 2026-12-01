@@ -1,4 +1,5 @@
-use crate::config::{Config, days_back};
+use crate::config::{self, Config, days_back};
+use crate::dayplan::{self, PlanDay, Target, Template};
 use crate::db::{self, Item, Kind};
 use crate::download::Source;
 use crate::habits::{self, HabitStatus};
@@ -166,6 +167,12 @@ pub struct Day {
     pub projects_met: u32,
     /// Sum of each project's share of its goal, each capped at 1.
     pub projects_share: f64,
+    /// 1 when the day's plan is a goal (it has study or work blocks; not on a holiday).
+    pub plan_due: u32,
+    /// 1 when enough of the plan's blocks were followed.
+    pub plan_met: u32,
+    /// The plan goal's share, capped at 1.
+    pub plan_share: f64,
 }
 
 impl Day {
@@ -185,6 +192,9 @@ impl std::ops::AddAssign for Day {
         self.projects_due += other.projects_due;
         self.projects_met += other.projects_met;
         self.projects_share += other.projects_share;
+        self.plan_due += other.plan_due;
+        self.plan_met += other.plan_met;
+        self.plan_share += other.plan_share;
     }
 }
 
@@ -215,11 +225,15 @@ impl Goals {
             .filter(|&(_, goal)| goal > 0.0)
             .map(|(done, goal)| (done / goal).clamp(0.0, 1.0))
             .collect();
-        let goals = shares.len() + day.habits_due as usize + day.projects_due as usize;
+        let goals = shares.len()
+            + day.habits_due as usize
+            + day.projects_due as usize
+            + day.plan_due as usize;
         if goals == 0 {
             return if day.is_empty() { 0.0 } else { 1.0 };
         }
-        (shares.iter().sum::<f64>() + day.habits_share + day.projects_share) / goals as f64
+        (shares.iter().sum::<f64>() + day.habits_share + day.projects_share + day.plan_share)
+            / goals as f64
     }
 
     pub fn met(&self, day: Day) -> bool {
@@ -229,8 +243,8 @@ impl Goals {
     /// (goals met, goals on), counting the same goals as [`Goals::progress`].
     pub fn tally(&self, day: Day) -> (u32, u32) {
         let (mut met, mut total) = (
-            day.habits_met + day.projects_met,
-            day.habits_due + day.projects_due,
+            day.habits_met + day.projects_met + day.plan_met,
+            day.habits_due + day.projects_due + day.plan_due,
         );
         for (done, goal) in [(day.minutes, self.minutes), (day.pages as f64, self.pages)] {
             if goal > 0.0 {
@@ -263,6 +277,10 @@ pub struct Snapshot {
     pub habits: Vec<HabitStatus>,
     /// Most recently committed to first.
     pub projects: Vec<ProjectStatus>,
+    /// Today's plan, with each block's times and what was done.
+    pub day_plan: Option<PlanDay>,
+    /// Day plan templates, by name.
+    pub templates: Vec<Template>,
 }
 
 impl Snapshot {
@@ -316,6 +334,44 @@ impl Snapshot {
             .collect();
         plan.sort_by_key(|c| c.deadline);
         plan
+    }
+
+    /// The name of what a block is spent on; `None` for no target, or one that's gone.
+    pub fn target_name(&self, target: &Target) -> Option<String> {
+        match target {
+            Target::None => None,
+            Target::Auto => Some("Most needed".to_owned()),
+            Target::Course(key) => self
+                .courses
+                .iter()
+                .find(|c| &c.key == key)
+                .map(|c| c.name.clone()),
+            Target::Book(id) => self
+                .books
+                .iter()
+                .find(|b| b.id == *id)
+                .map(|b| b.title.clone()),
+            Target::Habit(id) => self
+                .habits
+                .iter()
+                .find(|h| h.habit.id == *id)
+                .map(|h| h.habit.name.clone()),
+            Target::Project(id) => self
+                .projects
+                .iter()
+                .find(|p| p.project.id == *id)
+                .map(|p| p.project.name.clone()),
+        }
+    }
+
+    /// What a block is called: its label, else its target's name, else its kind.
+    pub fn block_title(&self, block: &dayplan::DayBlock) -> String {
+        let label = block.block.label.trim();
+        if !label.is_empty() {
+            return label.to_owned();
+        }
+        self.target_name(block.target())
+            .unwrap_or_else(|| block.block.kind.label().to_owned())
     }
 
     pub fn last_book(&self) -> Option<&Item> {
@@ -549,6 +605,51 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
     let mut books: Vec<Item> = items.into_iter().filter(|i| i.kind == Kind::Book).collect();
     books.sort_by_key(|b| (b.is_done(), b.id));
 
+    // Day plans: each one is a goal on its day, and today's is shown.
+    let day_start = cfg.day_start();
+    let now = config::now();
+    let mut day_plans = dayplan::day_plans(conn)?;
+    let logs = dayplan::Logs::load(conn)?;
+    if let Some(plan) = day_plans.get_mut(&today) {
+        let behind: Vec<(String, f64)> = courses
+            .iter()
+            .filter(|c| c.deadline.is_some() && c.next.is_some())
+            .map(|c| (c.key.clone(), c.left_today(today)))
+            .collect();
+        let slots = dayplan::schedule(plan, day_start);
+        let whole_day = dayplan::Slot {
+            start: plan.start,
+            end: slots.iter().map(|s| s.end).max().unwrap_or(plan.start),
+        };
+        for (ord, slot) in slots.iter().enumerate() {
+            if plan.blocks[ord].block.target != Target::Auto || plan.blocks[ord].picked.is_some() {
+                continue;
+            }
+            let Some(pick) = dayplan::pick_auto(plan, &behind, &logs, whole_day) else {
+                continue;
+            };
+            // Kept once the block starts, so it doesn't change halfway through.
+            if slot.start <= now {
+                dayplan::set_picked(conn, today, ord, &pick)?;
+            }
+            plan.blocks[ord].picked = Some(pick);
+        }
+    }
+    let mut day_plan = None;
+    for (date, plan) in &day_plans {
+        let status = PlanDay::new(plan, &logs, day_start, now);
+        if status.has_goal() && !holidays.contains(date) {
+            let day = days.entry(*date).or_default();
+            day.plan_due = 1;
+            day.plan_met = u32::from(status.met());
+            day.plan_share = status.share();
+        }
+        if *date == today {
+            day_plan = Some(status);
+        }
+    }
+    let templates = dayplan::templates(conn)?;
+
     let (streak, best_streak) = streaks(&days, goals, &holidays, today);
     Ok(Snapshot {
         today,
@@ -565,6 +666,8 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         reviewed_today,
         habits,
         projects,
+        day_plan,
+        templates,
     })
 }
 

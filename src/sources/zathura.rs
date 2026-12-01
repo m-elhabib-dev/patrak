@@ -4,7 +4,7 @@
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -48,9 +48,91 @@ pub fn read(db: &Path) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// Files open in running zathura processes, from their command lines.
+pub fn open_files() -> Vec<PathBuf> {
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in procs.flatten() {
+        let dir = entry.path();
+        let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        let mut args = cmdline
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned());
+        let is_zathura = args
+            .next()
+            .is_some_and(|exe| Path::new(&exe).file_name().is_some_and(|n| n == "zathura"));
+        if !is_zathura {
+            continue;
+        }
+        let cwd = std::fs::read_link(dir.join("cwd")).unwrap_or_default();
+        out.extend(files_in_args(args, &cwd));
+    }
+    out
+}
+
+/// The file arguments of a zathura command line, made absolute against `cwd`.
+fn files_in_args(args: impl Iterator<Item = String>, cwd: &Path) -> Vec<PathBuf> {
+    // Options that take a value as the next argument.
+    const WITH_VALUE: &[&str] = &[
+        "-c",
+        "--config-dir",
+        "-d",
+        "--data-dir",
+        "--cache-dir",
+        "-p",
+        "--plugins-dir",
+        "-e",
+        "--reparent",
+        "-w",
+        "--password",
+        "-P",
+        "--page",
+        "-l",
+        "--log-level",
+        "-x",
+        "--synctex-editor-command",
+        "--synctex-forward",
+        "--synctex-pid",
+        "-f",
+        "--find",
+        "--mode",
+        "--bookmark",
+    ];
+    let mut out = Vec::new();
+    let mut skip = false;
+    for arg in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if arg.starts_with('-') {
+            skip = WITH_VALUE.contains(&arg.as_str());
+            continue;
+        }
+        out.push(cwd.join(arg));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_files_in_zathura_arguments() {
+        let args = ["--fork", "-P", "12", "book.pdf", "/abs/other.djvu"].map(String::from);
+        assert_eq!(
+            files_in_args(args.into_iter(), Path::new("/home/me")),
+            [
+                PathBuf::from("/home/me/book.pdf"),
+                PathBuf::from("/abs/other.djvu")
+            ]
+        );
+    }
 
     #[test]
     fn reads_fileinfo() {

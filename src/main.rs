@@ -1,6 +1,7 @@
 mod cli;
 #[cfg(feature = "gui")]
 mod gui;
+mod plan_cli;
 
 use clap::{Parser, Subcommand};
 
@@ -19,8 +20,8 @@ struct Args {
 enum Cmd {
     /// Open the window (the default when no command is given)
     Gui {
-        /// Page to open: today, courses, books, projects, habits, stats or downloads
-        #[arg(long, value_parser = ["today", "courses", "books", "projects", "habits", "stats", "downloads"])]
+        /// Page to open: today, plan, courses, books, projects, habits, stats or downloads
+        #[arg(long, value_parser = ["today", "plan", "courses", "books", "projects", "habits", "stats", "downloads"])]
         page: Option<String>,
     },
     /// Today's minutes and pages against the daily goals, and what's next
@@ -77,6 +78,14 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
     },
+    /// Today's plan: the day in blocks of study, work and free time
+    Plan {
+        #[command(subcommand)]
+        cmd: Option<plan_cli::PlanCmd>,
+    },
+    /// Print the current plan block for a waybar module, updating as it changes, and notify
+    /// when a block starts (runs until stopped)
+    Bar,
     /// Heatmap, streaks and weekly totals
     Stats,
     /// Rescan the library and pull progress from mpv and zathura
@@ -115,6 +124,8 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Habits) => cli::habits(),
         Some(Cmd::Habit { name, amount }) => cli::habit(name, amount),
         Some(Cmd::Holiday { state }) => cli::holiday(state),
+        Some(Cmd::Plan { cmd }) => plan_cli::plan(cmd),
+        Some(Cmd::Bar) => plan_cli::waybar(),
         Some(Cmd::Stats) => cli::stats(),
         Some(Cmd::Sync { verbose }) => cli::sync(verbose),
         Some(Cmd::Remind) => cli::remind(),

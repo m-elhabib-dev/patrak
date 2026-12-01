@@ -28,15 +28,15 @@ fn paint(code: &str, s: &str) -> String {
     }
 }
 
-fn bold(s: &str) -> String {
+pub(crate) fn bold(s: &str) -> String {
     paint("1", s)
 }
 
-fn dim(s: &str) -> String {
+pub(crate) fn dim(s: &str) -> String {
     paint("2", s)
 }
 
-fn green(s: &str) -> String {
+pub(crate) fn green(s: &str) -> String {
     paint("32", s)
 }
 
@@ -44,7 +44,7 @@ fn purple(s: &str) -> String {
     paint("35", s)
 }
 
-fn bar(fraction: f64, width: usize) -> String {
+pub(crate) fn bar(fraction: f64, width: usize) -> String {
     let filled = ((fraction.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let done = "█".repeat(filled);
     let left = "░".repeat(width - filled);
@@ -56,7 +56,7 @@ fn bar(fraction: f64, width: usize) -> String {
 }
 
 /// Opens the database and syncs, which every command starts with.
-fn session() -> Result<(Session, Snapshot)> {
+pub(crate) fn session() -> Result<(Session, Snapshot)> {
     let mut s = Session::open()?;
     s.sync()?;
     let snap = s.snapshot()?;

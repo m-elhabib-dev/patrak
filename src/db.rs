@@ -208,6 +208,62 @@ CREATE TABLE downloads (
 );
 ";
 
+/// Version 8: day plans. Templates are reusable plans; `day_plans` holds each day's copy with
+/// what happened to its blocks. `watch_log` keeps mpv watch time by the minute and `reading_log`
+/// the minutes a book was open in zathura, so a block can tell what was done during it.
+const SCHEMA_V8: &str = "
+CREATE TABLE plan_templates (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    start      TEXT    NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE plan_template_blocks (
+    template_id INTEGER NOT NULL REFERENCES plan_templates(id) ON DELETE CASCADE,
+    ord         INTEGER NOT NULL,
+    kind        TEXT    NOT NULL,
+    target_kind TEXT    NOT NULL,
+    target_ref  TEXT    NOT NULL DEFAULT '',
+    label       TEXT    NOT NULL DEFAULT '',
+    minutes     INTEGER NOT NULL,
+    pinned      TEXT,
+    PRIMARY KEY (template_id, ord)
+);
+CREATE TABLE day_plans (
+    date        TEXT    PRIMARY KEY,
+    template_id INTEGER REFERENCES plan_templates(id) ON DELETE SET NULL,
+    start       INTEGER NOT NULL
+);
+CREATE TABLE day_plan_blocks (
+    date        TEXT    NOT NULL REFERENCES day_plans(date) ON DELETE CASCADE,
+    ord         INTEGER NOT NULL,
+    kind        TEXT    NOT NULL,
+    target_kind TEXT    NOT NULL,
+    target_ref  TEXT    NOT NULL DEFAULT '',
+    label       TEXT    NOT NULL DEFAULT '',
+    minutes     INTEGER NOT NULL,
+    pinned      TEXT,
+    extra       INTEGER NOT NULL DEFAULT 0,
+    ended_at    INTEGER,
+    skipped     INTEGER NOT NULL DEFAULT 0,
+    picked_kind TEXT,
+    picked_ref  TEXT,
+    logged      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (date, ord)
+);
+CREATE TABLE watch_log (
+    ts      INTEGER NOT NULL,
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    seconds REAL    NOT NULL
+);
+CREATE INDEX watch_log_ts ON watch_log (ts);
+CREATE TABLE reading_log (
+    minute  INTEGER NOT NULL,
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    PRIMARY KEY (minute, item_id)
+);
+";
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -260,6 +316,11 @@ fn init(conn: &Connection) -> Result<()> {
     if version < 7 {
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"
+        ))?;
+    }
+    if version < 8 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"
         ))?;
     }
     Ok(())
@@ -412,6 +473,20 @@ pub fn relink_moved(conn: &Connection, scanned: &[Scanned]) -> Result<Vec<Moved>
                 "UPDATE OR IGNORE course_plans SET course_key = ?2 WHERE course_key = ?1",
                 params![old.course_key, s.course_key],
             )?;
+            for table in ["plan_template_blocks", "day_plan_blocks"] {
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET target_ref = ?2
+                         WHERE target_kind = 'course' AND target_ref = ?1"
+                    ),
+                    params![old.course_key, s.course_key],
+                )?;
+            }
+            conn.execute(
+                "UPDATE day_plan_blocks SET picked_ref = ?2
+                 WHERE picked_kind = 'course' AND picked_ref = ?1",
+                params![old.course_key, s.course_key],
+            )?;
         }
         // The note moves along with its folder, keeping its name.
         let note = |dir: &str| format!("{dir}/notes/{}.md", old.title);
@@ -526,10 +601,39 @@ pub fn daily(conn: &Connection) -> Result<Vec<DailyRow>> {
     Ok(out)
 }
 
+/// Records `seconds` of a video watched up to `ts`.
+pub fn log_watch(conn: &Connection, ts: i64, item_id: i64, seconds: f64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO watch_log (ts, item_id, seconds) VALUES (?1, ?2, ?3)",
+        params![ts, item_id, seconds],
+    )?;
+    Ok(())
+}
+
+/// Records that a book was open during the minute holding `ts`.
+pub fn log_reading(conn: &Connection, ts: i64, item_id: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO reading_log (minute, item_id) VALUES (?1, ?2)",
+        params![ts.div_euclid(60), item_id],
+    )?;
+    Ok(())
+}
+
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()?)
+}
+
+/// Sets `key` to `value` unless it already is; returns whether it changed. Two processes doing
+/// this at once can't both see a change.
+pub fn meta_claim(conn: &Connection, key: &str, value: &str) -> Result<bool> {
+    let changed = conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+        params![key, value],
+    )?;
+    Ok(changed > 0)
 }
 
 pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -726,6 +830,15 @@ pub fn delete_downloads(conn: &Connection, ids: &[i64]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_claim_changes_once() {
+        let conn = open_in_memory().unwrap();
+        assert!(meta_claim(&conn, "k", "a").unwrap());
+        assert!(!meta_claim(&conn, "k", "a").unwrap());
+        assert!(meta_claim(&conn, "k", "b").unwrap());
+        assert_eq!(meta_get(&conn, "k").unwrap().as_deref(), Some("b"));
+    }
 
     #[test]
     fn download_history_keeps_one_record_until_finished() {

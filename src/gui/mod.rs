@@ -5,6 +5,8 @@ mod download_history;
 mod habit_dialog;
 mod habits;
 mod notes;
+mod plan;
+mod plan_dialog;
 mod prefs;
 mod projects;
 mod review_dialog;
@@ -84,6 +86,23 @@ pub enum Action {
     StopAllDownloads,
     ResumeAllDownloads,
     OpenUrl(String),
+    /// Start today's plan now.
+    PlanStart,
+    /// End the current block now.
+    PlanNext,
+    /// Skip a block, or stop skipping it.
+    PlanSkip(usize),
+    /// Add minutes to the current block.
+    PlanExtend(i64),
+    /// Give a block a fixed start, or clear it.
+    PlanPin(usize, Option<chrono::NaiveTime>),
+    /// Log minutes spent on a block.
+    PlanLog(usize, i64),
+    /// Use a template for today.
+    PlanUse(i64),
+    /// Edit a plan template; `None` makes a new one.
+    EditTemplate(Option<i64>),
+    EditTodayPlan,
 }
 
 pub type Act = Rc<dyn Fn(Action)>;
@@ -99,10 +118,11 @@ const CSS: &str = "
 .holiday-pill { background-color: @purple_3; color: white; border-radius: 999px; padding: 2px 10px; font-weight: bold; }
 .stat-card { padding: 14px 18px; }
 levelbar.goal block { min-height: 14px; border-radius: 7px; }
+row.plan-current { background-color: alpha(@accent_bg_color, 0.18); }
 ";
 
 /// Loaded above the user's own gtk.css, whose `button:checked` would otherwise paint the
-/// holiday button in the theme's accent colour. The tabs are also tighter, so all seven labels
+/// holiday button in the theme's accent colour. The tabs are also tighter, so all eight labels
 /// fit at the default window width.
 const HOLIDAY_CSS: &str = "
 button.holiday:checked { background-color: @purple_3; color: white; }
@@ -146,6 +166,7 @@ struct App {
     toasts: adw::ToastOverlay,
     banner: adw::Banner,
     today: today::TodayPage,
+    plan: plan::PlanPage,
     courses: courses::CoursesPage,
     books: books::BooksPage,
     projects: projects::ProjectsPage,
@@ -181,6 +202,7 @@ impl App {
             });
 
             let today = today::TodayPage::new(act.clone());
+            let plan = plan::PlanPage::new(act.clone());
             let courses = courses::CoursesPage::new(act.clone());
             let books = books::BooksPage::new(act.clone());
             let projects = projects::ProjectsPage::new(act.clone());
@@ -190,6 +212,12 @@ impl App {
 
             let stack = adw::ViewStack::new();
             stack.add_titled_with_icon(&today.root, Some("today"), "Today", "starred-symbolic");
+            stack.add_titled_with_icon(
+                &plan.root,
+                Some("plan"),
+                "Plan",
+                "x-office-calendar-symbolic",
+            );
             stack.add_titled_with_icon(
                 &courses.root,
                 Some("courses"),
@@ -313,6 +341,7 @@ impl App {
                 toasts,
                 banner,
                 today,
+                plan,
                 courses,
                 books,
                 projects,
@@ -537,6 +566,44 @@ impl App {
             Action::ClearDownloads => download_dialog::confirm_clear_history(self),
             Action::StopAllDownloads => self.downloads.stop_all(),
             Action::ResumeAllDownloads => download_dialog::resume_all(self),
+            Action::PlanStart => {
+                self.plan_change("start the plan", |conn, _, today| {
+                    patrak::dayplan::start(conn, today, config::now())
+                });
+            }
+            Action::PlanNext => self.plan_change("move on", |conn, cfg, today| {
+                patrak::dayplan::next(conn, cfg, today, config::now(), false)
+            }),
+            Action::PlanSkip(ord) => self.plan_change("skip the block", move |conn, cfg, today| {
+                patrak::dayplan::skip(conn, cfg, today, ord, config::now())
+            }),
+            Action::PlanExtend(minutes) => {
+                self.plan_change("extend the block", move |conn, cfg, today| {
+                    patrak::dayplan::extend(conn, cfg, today, config::now(), minutes)
+                });
+            }
+            Action::PlanPin(ord, time) => {
+                self.plan_change("set the time", move |conn, cfg, today| {
+                    patrak::dayplan::pin(conn, cfg, today, ord, time)
+                });
+            }
+            Action::PlanLog(ord, minutes) => {
+                self.plan_change("log the block", move |conn, _, today| {
+                    patrak::dayplan::log(conn, today, ord, minutes)
+                });
+            }
+            Action::PlanUse(id) => self.plan_change("use the plan", move |conn, cfg, today| {
+                patrak::dayplan::use_template(conn, cfg, today, id)
+            }),
+            Action::EditTemplate(id) => {
+                let template =
+                    id.and_then(|id| snap.templates.iter().find(|t| t.id == id).cloned());
+                if id.is_some() && template.is_none() {
+                    return;
+                }
+                plan_dialog::show(self, plan_dialog::Editing::Template(template));
+            }
+            Action::EditTodayPlan => plan_dialog::show(self, plan_dialog::Editing::Today),
             Action::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
                     Some(&self.window),
@@ -544,6 +611,24 @@ impl App {
                     |_| {},
                 );
             }
+        }
+    }
+
+    /// Changes today's plan with `f`, then refreshes; `what` names it in an error.
+    fn plan_change(
+        self: &Rc<Self>,
+        what: &str,
+        f: impl FnOnce(&rusqlite::Connection, &Config, NaiveDate) -> anyhow::Result<()>,
+    ) {
+        let cfg = self.cfg.borrow().clone();
+        let today = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .map_or_else(|| cfg.today(), |s| s.today);
+        match db::open(&self.paths.db()).and_then(|conn| f(&conn, &cfg, today)) {
+            Ok(()) => self.refresh(),
+            Err(e) => self.toast(&format!("Couldn't {what}: {e:#}")),
         }
     }
 
@@ -627,6 +712,7 @@ impl App {
         }
         let snap = Rc::new(snap);
         self.today.update(&snap);
+        self.plan.update(&snap);
         self.courses.update(&snap);
         self.books.update(&snap);
         self.projects.update(&snap);

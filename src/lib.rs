@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dayplan;
 pub mod db;
 pub mod download;
 pub mod habits;
