@@ -616,20 +616,21 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
             .filter(|c| c.deadline.is_some() && c.next.is_some())
             .map(|c| (c.key.clone(), c.left_today(today)))
             .collect();
-        let slots = dayplan::schedule(plan, day_start);
+        let slots = dayplan::schedule(plan);
         let whole_day = dayplan::Slot {
             start: plan.start,
-            end: slots.iter().map(|s| s.end).max().unwrap_or(plan.start),
+            end: slots.last().map_or(plan.start, |s| s.end),
         };
-        for (ord, slot) in slots.iter().enumerate() {
-            if plan.blocks[ord].block.target != Target::Auto || plan.blocks[ord].picked.is_some() {
+        for ord in 0..plan.blocks.len() {
+            let b = &plan.blocks[ord];
+            if b.block.target != Target::Auto || b.picked.is_some() {
                 continue;
             }
             let Some(pick) = dayplan::pick_auto(plan, &behind, &logs, whole_day) else {
                 continue;
             };
             // Kept once the block starts, so it doesn't change halfway through.
-            if slot.start <= now {
+            if b.started_at.is_some() {
                 dayplan::set_picked(conn, today, ord, &pick)?;
             }
             plan.blocks[ord].picked = Some(pick);

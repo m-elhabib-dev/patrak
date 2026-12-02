@@ -1,10 +1,11 @@
-//! The Plan page: today's blocks with their times, what was done in each, and buttons to start,
-//! move on, extend, skip, log and pick a template.
+//! The Plan page: today's timetable of blocks, what was done in each, and buttons to start and
+//! stop blocks, log them and pick a template. Nothing starts by itself.
 
 use super::widgets::{done_mark, icon_button, label, page, pill_button, progress, row, section};
 use super::{Act, Action};
+use crate::plan_cli::block_detail;
 use adw::prelude::*;
-use patrak::config::{self, parse_hhmm};
+use patrak::config;
 use patrak::dayplan::{BlockStatus, Kind, State, Target, clock};
 use patrak::progress::Snapshot;
 
@@ -16,6 +17,7 @@ pub struct PlanPage {
     templates: gtk::ListBox,
     /// Holds the templates list; closed when one is picked.
     popover: gtk::Popover,
+    /// Starts the block whose time it is.
     start: gtk::Button,
     edit: gtk::Button,
     list: gtk::ListBox,
@@ -35,12 +37,13 @@ impl PlanPage {
         overall.add_css_class("goal");
 
         let start = gtk::Button::builder()
-            .label("Start Now")
-            .tooltip_text("Start the first block now; the rest follow it")
+            .label("Start")
             .valign(gtk::Align::Center)
             .build();
+        start.add_css_class("pill");
+        start.add_css_class("suggested-action");
         let a = act.clone();
-        start.connect_clicked(move |_| a(Action::PlanStart));
+        start.connect_clicked(move |_| a(Action::PlanStartNext));
         let edit = gtk::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text("Change today’s blocks")
@@ -94,7 +97,7 @@ impl PlanPage {
         content.append(&header);
 
         let hint = label(
-            "Times move only when you start, move on, extend or skip. A study or work block counts as followed when ¾ of it went to its course, book or project, or you logged it.",
+            "Blocks keep their times and never start by themselves. Starting a block ends the one running; started late, it has until the next block’s time. A study or work block counts as followed when ¾ of its time went to its course, book or project, or you logged it.",
             &["dim-label", "caption"],
         );
         let (blocks_box, list) = section("Blocks");
@@ -106,7 +109,7 @@ impl PlanPage {
         let empty = adw::StatusPage::builder()
             .icon_name("x-office-calendar-symbolic")
             .title("No Plan for Today")
-            .description("Split your day into blocks of study, work and free time. Each block can follow a course, a book, a project or a habit, and the plan becomes one of your daily goals.")
+            .description("Split your day into hour blocks of study, work and free time. Each block can follow a course, a book, a project or a habit, and the plan becomes one of your daily goals.")
             .child(&create)
             .build();
         content.append(&empty);
@@ -146,7 +149,6 @@ impl PlanPage {
         };
         self.empty.set_visible(false);
         self.blocks_box.set_visible(true);
-        self.start.set_visible(true);
         self.edit.set_visible(true);
         let name = day
             .template
@@ -160,35 +162,48 @@ impl PlanPage {
         } else if day.has_goal() {
             parts.push(day.progress_text());
         }
-        match (day.current(), day.next_up()) {
-            (Some(b), _) => parts.push(format!(
-                "now {} until {}",
-                snap.block_title(&b.day),
-                clock(b.slot.end)
-            )),
-            (None, Some(b)) => parts.push(format!(
+        if let Some(r) = day.running() {
+            parts.push(format!("now {}", snap.block_title(&r.day)));
+        }
+        match (day.due(), day.next_up()) {
+            (Some(d), _) => parts.push(format!("time for {}", snap.block_title(&d.day))),
+            (None, Some(n)) if day.running().is_none() => parts.push(format!(
                 "next {} at {}",
-                snap.block_title(&b.day),
-                clock(b.slot.start)
+                snap.block_title(&n.day),
+                clock(n.slot.start)
             )),
-            (None, None) => parts.push("done for today".to_owned()),
+            _ => {}
+        }
+        if day.is_over() {
+            parts.push("done for today".to_owned());
         }
         self.summary.set_label(&parts.join("  ·  "));
         self.overall
             .set_visible(day.has_goal() && !snap.holiday_today());
         self.overall.set_value(day.share());
-        self.start
-            .set_visible(day.blocks.iter().all(|b| b.state == State::Upcoming));
+
+        // The header button starts the block whose time it is, or the next one.
+        let to_start = day.to_start();
+        match to_start {
+            Some(b) => {
+                self.start
+                    .set_label(&format!("Start {}", snap.block_title(&b.day)));
+                self.start
+                    .set_tooltip_text(Some(if day.running().is_some() {
+                        "Ends the running block and starts this one"
+                    } else {
+                        "Start this block now"
+                    }));
+                self.start.set_visible(true);
+            }
+            None => self.start.set_visible(false),
+        }
 
         self.list.remove_all();
-        // The block to get ready for when none is running.
-        let next_ord = match day.current() {
-            Some(_) => None,
-            None => day.next_up().map(|b| b.ord),
-        };
+        let to_start = to_start.map(|b| b.ord);
         for b in &day.blocks {
             self.list
-                .append(&block_row(b, snap, now, next_ord, &self.act));
+                .append(&block_row(b, snap, now, to_start, &self.act));
         }
     }
 
@@ -197,16 +212,14 @@ impl PlanPage {
         list.remove_all();
         let today_template = snap.day_plan.as_ref().and_then(|d| d.template);
         for t in &snap.templates {
-            let minutes: i64 = t.blocks.iter().map(|b| b.minutes).sum();
+            let hours: i64 = t.blocks.iter().map(|b| b.hours()).sum();
             let mut subtitle = format!(
-                "from {}  ·  {} blocks  ·  {}h{:02}",
+                "from {}  ·  {} blocks  ·  {hours}h",
                 t.start.format("%H:%M"),
-                t.blocks.len(),
-                minutes / 60,
-                minutes % 60
+                t.blocks.len()
             );
-            if t.is_default {
-                subtitle.push_str("  ·  every day");
+            if !t.days.is_empty() {
+                subtitle.push_str(&format!("  ·  {}", t.days.text()));
             }
             let r = row(&t.name, &subtitle);
             let id = t.id;
@@ -236,20 +249,17 @@ impl PlanPage {
             }
             list.append(&r);
         }
-        if snap.templates.is_empty() {
-            list.set_visible(false);
-        } else {
-            list.set_visible(true);
-        }
+        list.set_visible(!snap.templates.is_empty());
     }
 }
 
-/// One block: its times and title, what was done, and the buttons that fit its state.
+/// One block: its time in the timetable and title, what was done, and the buttons that fit its
+/// state. `to_start` is the block the header's Start button starts.
 fn block_row(
     b: &BlockStatus,
     snap: &Snapshot,
     now: i64,
-    next_ord: Option<usize>,
+    to_start: Option<usize>,
     act: &Act,
 ) -> adw::ActionRow {
     let kind = b.day.block.kind;
@@ -258,50 +268,37 @@ fn block_row(
         kind.label().to_owned(),
     ];
     let title = snap.block_title(&b.day);
-    if !b.day.block.label.trim().is_empty()
-        && let Some(target) = snap.target_name(b.day.target())
+    if let Some(target) = snap.target_name(b.day.target())
         && target != title
     {
         sub.push(target);
     }
-    if b.day.skipped {
-        sub.push("skipped".into());
-    } else if b.counts() && b.state != State::Upcoming {
-        sub.push(format!("{:.0} of {:.0} min", b.done, b.slot.minutes()));
-    }
-    if b.state == State::Current {
-        sub.push(format!("{} min left", b.left(now)));
-    }
-    if b.day.block.pinned.is_some() {
-        sub.push("fixed start".into());
+    let detail = block_detail(b, now);
+    if !detail.is_empty() {
+        sub.push(detail);
     }
     let r = row(&title, &sub.join("  ·  "));
     r.set_subtitle_lines(2);
 
-    let icon = gtk::Image::from_icon_name(kind.icon());
-    if b.counts() {
-        let mark = done_mark(b.followed());
-        if !b.followed() {
-            r.add_prefix(&icon);
-        } else {
-            r.add_prefix(&mark);
-        }
+    if b.followed() {
+        r.add_prefix(&done_mark(true));
     } else {
-        r.add_prefix(&icon);
+        r.add_prefix(&gtk::Image::from_icon_name(kind.icon()));
     }
-    if b.state == State::Current {
-        r.add_css_class("plan-current");
-    } else if kind == Kind::Free || b.day.skipped {
-        r.add_css_class("dim-label");
+    match b.state {
+        State::Running => r.add_css_class("plan-current"),
+        State::Due => r.add_css_class("plan-due"),
+        State::Missed => r.add_css_class("dim-label"),
+        _ if kind == Kind::Free => r.add_css_class("dim-label"),
+        _ => {}
     }
 
     let ord = b.ord;
-    if b.state != State::Upcoming && b.counts() && !b.day.skipped {
+    if b.ran.is_some() && b.counts() {
         r.add_suffix(&progress(b.share(), 70));
     }
-    // Start what the block is spent on: the running block, or the next one between blocks.
-    let up_next = b.state == State::Upcoming && next_ord == Some(b.ord);
-    if b.state == State::Current || up_next {
+    // What the block is spent on, for the running block and the one to start.
+    if b.state == State::Running || to_start == Some(ord) {
         match b.day.target() {
             Target::Course(key) => {
                 if let Some(start) = snap
@@ -327,43 +324,31 @@ fn block_row(
     if b.counts() && b.day.target().is_logged() && b.state != State::Upcoming {
         r.add_suffix(&log_button(b, act));
     }
-    match b.state {
-        State::Current => {
-            r.add_suffix(&icon_button(
-                "list-add-symbolic",
-                "15 more minutes; later blocks move",
-                act,
-                || Action::PlanExtend(15),
-            ));
-            r.add_suffix(&icon_button(
-                "media-skip-forward-symbolic",
-                "Next block now",
-                act,
-                || Action::PlanNext,
-            ));
+    if b.state == State::Running {
+        r.add_suffix(&icon_button(
+            "media-playback-stop-symbolic",
+            "Stop this block",
+            act,
+            || Action::PlanStop,
+        ));
+    } else if b.state != State::Missed {
+        let (text, tooltip) = match b.state {
+            State::Done => ("Resume", "Carry on with this block, ending the one running"),
+            _ => ("Start", "Start this block now, ending the one running"),
+        };
+        let start = gtk::Button::builder()
+            .label(text)
+            .tooltip_text(tooltip)
+            .valign(gtk::Align::Center)
+            .build();
+        if to_start == Some(ord) {
+            start.add_css_class("suggested-action");
+        } else {
+            start.add_css_class("flat");
         }
-        State::Upcoming => {
-            r.add_suffix(&time_button(b, act));
-            r.add_suffix(&icon_button(
-                "action-unavailable-symbolic",
-                if b.day.skipped {
-                    "Don’t skip"
-                } else {
-                    "Skip this block"
-                },
-                act,
-                move || Action::PlanSkip(ord),
-            ));
-        }
-        State::Past if b.day.skipped => {
-            r.add_suffix(&icon_button(
-                "edit-undo-symbolic",
-                "Don’t skip",
-                act,
-                move || Action::PlanSkip(ord),
-            ));
-        }
-        State::Past => {}
+        let act = act.clone();
+        start.connect_clicked(move |_| act(Action::PlanStart(ord)));
+        r.add_suffix(&start);
     }
     r
 }
@@ -381,7 +366,7 @@ fn small_button(text: &str, act: &Act, action: impl Fn() -> Action + 'static) ->
 
 /// Logs minutes on a block tracked by hand; the popover starts at the whole block.
 fn log_button(b: &BlockStatus, act: &Act) -> gtk::MenuButton {
-    let length = b.slot.minutes().round();
+    let length = b.length().round();
     let spin = gtk::SpinButton::with_range(0.0, 600.0, 5.0);
     spin.set_value(if b.day.logged > 0 {
         b.day.logged as f64
@@ -417,58 +402,5 @@ fn log_button(b: &BlockStatus, act: &Act) -> gtk::MenuButton {
     if b.day.logged == 0 {
         button.add_css_class("flat");
     }
-    button
-}
-
-/// Sets a fixed start for a block, or clears it.
-fn time_button(b: &BlockStatus, act: &Act) -> gtk::MenuButton {
-    let entry = gtk::Entry::builder()
-        .text(clock(b.slot.start))
-        .placeholder_text("HH:MM")
-        .width_chars(6)
-        .build();
-    let set = gtk::Button::builder().label("Set").build();
-    set.add_css_class("suggested-action");
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.append(&entry);
-    line.append(&set);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.append(&label("Start at", &["heading"]));
-    content.append(&line);
-    let popover = gtk::Popover::builder().child(&content).build();
-    let ord = b.ord;
-    if b.day.block.pinned.is_some() {
-        let clear = gtk::Button::builder()
-            .label("Follow the block before")
-            .build();
-        clear.add_css_class("flat");
-        let (act, p) = (act.clone(), popover.clone());
-        clear.connect_clicked(move |_| {
-            p.popdown();
-            act(Action::PlanPin(ord, None));
-        });
-        content.append(&clear);
-    }
-    let error = label("Give the time as HH:MM", &["error", "caption"]);
-    error.set_visible(false);
-    content.append(&error);
-    let (act, p) = (act.clone(), popover.clone());
-    let apply = move |e: &gtk::Entry| match parse_hhmm(&e.text()) {
-        Some(t) => {
-            p.popdown();
-            act(Action::PlanPin(ord, Some(t)));
-        }
-        None => error.set_visible(true),
-    };
-    let (e, ap) = (entry.clone(), apply.clone());
-    set.connect_clicked(move |_| ap(&e));
-    entry.connect_activate(move |e| apply(e));
-    let button = gtk::MenuButton::builder()
-        .icon_name("alarm-symbolic")
-        .tooltip_text("Start this block at a set time")
-        .valign(gtk::Align::Center)
-        .popover(&popover)
-        .build();
-    button.add_css_class("flat");
     button
 }

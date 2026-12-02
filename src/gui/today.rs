@@ -191,30 +191,44 @@ impl TodayPage {
     fn update_next(&self, snap: &Snapshot) {
         let (act, list) = (&self.act, &self.next_list);
         list.remove_all();
-        if let Some(day) = &snap.day_plan
-            && let Some(b) = day.current()
-        {
-            let mut subtitle = format!(
-                "{} until {}  ·  {} min left",
-                b.day.block.kind.label(),
-                clock(b.slot.end),
-                b.left(patrak::config::now())
-            );
-            if let Some(next) = day.blocks.get(b.ord + 1) {
-                subtitle.push_str(&format!(
-                    "  ·  then {}",
-                    isolate(&snap.block_title(&next.day))
+        if let Some(day) = &snap.day_plan {
+            let now = patrak::config::now();
+            if let Some(b) = day.running() {
+                let left = b.left(now);
+                let mut subtitle = if left >= 0 {
+                    format!("{} min left, until {}", left, clock(b.slot.end))
+                } else {
+                    format!("{} min past {}", -left, clock(b.slot.end))
+                };
+                if let Some(next) = day.blocks.get(b.ord + 1) {
+                    subtitle.push_str(&format!(
+                        "  ·  then {}",
+                        isolate(&snap.block_title(&next.day))
+                    ));
+                }
+                let r = row(&snap.block_title(&b.day), &subtitle);
+                r.add_prefix(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
+                r.add_suffix(&icon_button(
+                    "media-playback-stop-symbolic",
+                    "Stop this block",
+                    act,
+                    || Action::PlanStop,
                 ));
+                list.append(&r);
             }
-            let r = row(&snap.block_title(&b.day), &subtitle);
-            r.add_prefix(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
-            r.add_suffix(&icon_button(
-                "media-skip-forward-symbolic",
-                "Next block now",
-                act,
-                || Action::PlanNext,
-            ));
-            list.append(&r);
+            if let Some(d) = day.due() {
+                let late = (now - d.slot.start) / 60;
+                let subtitle = if late > 0 {
+                    format!("due at {}  ·  {late} min late", clock(d.slot.start))
+                } else {
+                    format!("due at {}", clock(d.slot.start))
+                };
+                let r = row(&snap.block_title(&d.day), &subtitle);
+                r.add_prefix(&gtk::Image::from_icon_name("alarm-symbolic"));
+                let ord = d.ord;
+                r.add_suffix(&pill_button("Start", act, move || Action::PlanStart(ord)));
+                list.append(&r);
+            }
         }
         match snap.current_course() {
             Some(course) => {

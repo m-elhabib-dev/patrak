@@ -1,11 +1,11 @@
-//! `patrak plan`: today's plan in the terminal, and `patrak bar`: the current block for waybar,
-//! with a notification and a sound when a block starts.
+//! `patrak plan`: today's plan in the terminal, and `patrak bar`: the running block for waybar,
+//! with a notification and a sound when a block's time comes.
 
 use crate::cli::{bar, bold, dim, green, session};
 use anyhow::{Context, Result, bail};
 use patrak::Session;
-use patrak::config::{self, Config, parse_hhmm};
-use patrak::dayplan::{self, BlockStatus, Kind, PlanDay, State, Target, clock};
+use patrak::config::{self, Config};
+use patrak::dayplan::{self, BlockStatus, Kind, PlanDay, State, clock};
 use patrak::db;
 use patrak::progress::Snapshot;
 use std::io::Write;
@@ -20,19 +20,13 @@ const NOTIFIED: &str = "plan_notified";
 
 #[derive(clap::Subcommand)]
 pub enum PlanCmd {
-    /// Start the plan now, or at HH:MM: the first block starts then and the rest follow
-    Start { at: Option<String> },
-    /// End the current block now and start the next one
-    Next,
-    /// End the current block now, marking it skipped
-    Skip,
-    /// Add minutes to the current block, moving the rest (15 by default; negative shortens it)
-    Extend {
-        #[arg(allow_negative_numbers = true)]
-        minutes: Option<i64>,
-    },
-    /// Log minutes done on the current block, for habits and blocks without a course, book or
-    /// project (its whole length by default)
+    /// Start a block now, ending the running one: the block whose time it is by default, or one
+    /// given by its number or name
+    Start { block: Option<String> },
+    /// Stop the running block without starting another
+    Stop,
+    /// Log minutes done on the running block, for habits and blocks without a course, book or
+    /// project (its whole time by default)
     Done { minutes: Option<i64> },
     /// Use a plan template for today, replacing today's plan
     Use { name: String },
@@ -45,32 +39,26 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
     let (conn, cfg, today, now) = (&session.conn, &session.cfg, snap.today, config::now());
     match cmd {
         None => {}
-        Some(PlanCmd::Start { at }) => {
-            let ts = match at {
-                Some(text) => {
-                    let time = parse_hhmm(&text).context("give the time as HH:MM")?;
-                    dayplan::at(today, time, cfg.day_start())
-                }
-                None => now,
-            };
-            dayplan::start(conn, today, ts)?;
+        Some(PlanCmd::Start { block: None }) => {
+            dayplan::start_next(conn, cfg, today, now)?;
         }
-        Some(PlanCmd::Next) => dayplan::next(conn, cfg, today, now, false)?,
-        Some(PlanCmd::Skip) => dayplan::next(conn, cfg, today, now, true)?,
-        Some(PlanCmd::Extend { minutes }) => {
-            dayplan::extend(conn, cfg, today, now, minutes.unwrap_or(15))?
+        Some(PlanCmd::Start { block: Some(query) }) => {
+            let day = snap.day_plan.as_ref().context("today has no plan")?;
+            let ord = find_block(&snap, day, &query)?;
+            dayplan::start(conn, today, ord, now)?;
         }
+        Some(PlanCmd::Stop) => dayplan::stop(conn, today, now)?,
         Some(PlanCmd::Done { minutes }) => {
-            let current = snap
+            let running = snap
                 .day_plan
                 .as_ref()
-                .and_then(PlanDay::current)
+                .and_then(PlanDay::running)
                 .context("no block is running")?;
-            if !current.day.target().is_logged() || current.day.block.kind == Kind::Free {
+            if !running.day.target().is_logged() || running.day.block.kind == Kind::Free {
                 bail!("this block is measured by itself; nothing to log");
             }
-            let minutes = minutes.unwrap_or(current.slot.minutes().round() as i64);
-            dayplan::log(conn, today, current.ord, minutes)?;
+            let minutes = minutes.unwrap_or(running.length().round() as i64);
+            dayplan::log(conn, today, running.ord, minutes)?;
         }
         Some(PlanCmd::Use { name }) => {
             let found: Vec<_> = snap
@@ -104,17 +92,19 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
                 );
             }
             for t in &snap.templates {
-                let minutes: i64 = t.blocks.iter().map(|b| b.minutes).sum();
+                let hours: i64 = t.blocks.iter().map(|b| b.hours()).sum();
                 println!(
                     "  {}  {}",
                     bold(&t.name),
                     dim(&format!(
-                        "from {}, {} blocks, {}h{:02}{}",
+                        "from {}, {} blocks, {hours}h{}",
                         t.start.format("%H:%M"),
                         t.blocks.len(),
-                        minutes / 60,
-                        minutes % 60,
-                        if t.is_default { "  · default" } else { "" }
+                        if t.days.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {}", t.days.text())
+                        }
                     ))
                 );
             }
@@ -123,6 +113,30 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
     }
     print_plan(&session.snapshot()?, now);
     Ok(())
+}
+
+/// A block by its number in `patrak plan` (from 1), or by a name it contains; among several,
+/// the first not started.
+fn find_block(snap: &Snapshot, day: &PlanDay, query: &str) -> Result<usize> {
+    if let Ok(n) = query.trim().parse::<usize>() {
+        if (1..=day.blocks.len()).contains(&n) {
+            return Ok(n - 1);
+        }
+        bail!("there are blocks 1 to {}", day.blocks.len());
+    }
+    let q = query.to_lowercase();
+    let found: Vec<&BlockStatus> = day
+        .blocks
+        .iter()
+        .filter(|b| snap.block_title(&b.day).to_lowercase().contains(&q))
+        .collect();
+    found
+        .iter()
+        .find(|b| matches!(b.state, State::Due | State::Upcoming))
+        .or_else(|| found.iter().find(|b| b.day.started_at.is_none()))
+        .or(found.first())
+        .map(|b| b.ord)
+        .with_context(|| format!("no block matches “{query}”"))
 }
 
 fn print_plan(snap: &Snapshot, now: i64) {
@@ -148,9 +162,9 @@ fn print_plan(snap: &Snapshot, now: i64) {
     );
     for b in &day.blocks {
         let mark = match b.state {
-            State::Current => bold("▶"),
+            State::Running => bold("▶"),
+            State::Due => bold("→"),
             _ if b.followed() => green("✓"),
-            _ if b.day.skipped => dim("–"),
             _ => " ".to_owned(),
         };
         let times = format!("{}–{}", clock(b.slot.start), clock(b.slot.end));
@@ -161,8 +175,12 @@ fn print_plan(snap: &Snapshot, now: i64) {
         let title = snap.block_title(&b.day);
         let detail = block_detail(b, now);
         let pad = " ".repeat(22usize.saturating_sub(title.chars().count()));
-        let line = format!("  {mark} {times}  {kind}  {title}{pad}  {}", dim(&detail));
-        if b.day.block.kind == Kind::Free && b.state != State::Current {
+        let line = format!(
+            "{:>3} {mark} {times}  {kind}  {title}{pad}  {}",
+            b.ord + 1,
+            dim(&detail)
+        );
+        if b.day.block.kind == Kind::Free && b.state != State::Running {
             println!("{}", dim(&line));
         } else {
             println!("{line}");
@@ -170,18 +188,43 @@ fn print_plan(snap: &Snapshot, now: i64) {
     }
 }
 
-/// "45 of 60 min", "24m left", "skipped".
-fn block_detail(b: &BlockStatus, now: i64) -> String {
+/// "started 13:44 · 30 of 46 min · 24m left", "not started", "start now · 14m late".
+pub fn block_detail(b: &BlockStatus, now: i64) -> String {
     let mut parts = Vec::new();
-    if b.day.skipped {
-        parts.push("skipped".to_owned());
-    } else if b.counts() && b.state != State::Upcoming {
-        parts.push(format!("{:.0} of {:.0} min", b.done, b.slot.minutes()));
+    match b.state {
+        State::Upcoming => {}
+        State::Missed => parts.push("not started".to_owned()),
+        State::Due => {
+            let late = (now - b.slot.start) / 60;
+            parts.push(if late > 0 {
+                format!("start now · {late}m late")
+            } else {
+                "start now".to_owned()
+            });
+        }
+        State::Running | State::Done => {
+            if let Some(ran) = b.ran {
+                let span = if b.state == State::Running {
+                    format!("started {}", clock(ran.start))
+                } else {
+                    format!("{}–{}", clock(ran.start), clock(ran.end))
+                };
+                parts.push(span);
+            }
+            if b.counts() {
+                parts.push(format!("{:.0} of {:.0} min", b.done, b.length()));
+            }
+            if b.state == State::Running {
+                let left = b.left(now);
+                parts.push(if left >= 0 {
+                    format!("{} left", minutes_text(left))
+                } else {
+                    format!("{} over", minutes_text(-left))
+                });
+            }
+        }
     }
-    if b.state == State::Current {
-        parts.push(format!("{} left", minutes_text(b.left(now))));
-    }
-    parts.join("  ·  ")
+    parts.join(" · ")
 }
 
 /// "24m" or "1h05".
@@ -268,8 +311,8 @@ fn icon(kind: Kind) -> &'static str {
 
 const SEP: &str = "<span color='#6c7086'>|</span>";
 
-/// The waybar module's JSON: the current block and its minutes left, or the first block and
-/// when it starts; nothing once the plan is over.
+/// The waybar module's JSON: the running block and its minutes left, the block to start, or
+/// the first block and when it's due; nothing once the plan is over.
 fn bar_json(snap: &Snapshot, now: i64) -> String {
     let empty = || serde_json::json!({ "text": "", "class": "none" }).to_string();
     let Some(day) = &snap.day_plan else {
@@ -278,27 +321,47 @@ fn bar_json(snap: &Snapshot, now: i64) -> String {
     if snap.holiday_today() {
         return empty();
     }
-    let (text, class) = if let Some(b) = day.current() {
-        let title = escape(&snap.block_title(&b.day));
-        let kind = b.day.block.kind;
-        let mut text = format!("{} {title} {}", icon(kind), minutes_text(b.left(now)));
-        if b.counts() && b.followed() {
-            text.push_str(" \u{f00c}");
+    let title = |b: &BlockStatus| escape(&snap.block_title(&b.day));
+    let (text, class) = match (day.running(), day.due()) {
+        (Some(r), due) => {
+            let kind = r.day.block.kind;
+            let left = r.left(now);
+            let mut text = if left >= 0 {
+                format!("{} {} {}", icon(kind), title(r), minutes_text(left))
+            } else {
+                format!("{} {} +{}", icon(kind), title(r), minutes_text(-left))
+            };
+            if r.counts() && r.followed() {
+                text.push_str(" \u{f00c}");
+            }
+            match due.filter(|_| left < 0) {
+                Some(d) => {
+                    text.push_str(&format!(" → {}", title(d)));
+                    (text, "late")
+                }
+                None => (text, kind_class(kind)),
+            }
         }
-        (text, kind_class(kind))
-    } else if let Some(b) = day.next_up() {
-        // Before the plan starts, or in a gap before a block with a fixed start.
-        let title = escape(&snap.block_title(&b.day));
-        (
-            format!(
-                "{} {title} at {}",
-                icon(b.day.block.kind),
-                clock(b.slot.start)
+        (None, Some(d)) => {
+            let late = (now - d.slot.start) / 60;
+            let mut text = format!("{} start {}", icon(d.day.block.kind), title(d));
+            if late > 0 {
+                text.push_str(&format!(" · {late}m late"));
+            }
+            (text, "due")
+        }
+        (None, None) => match day.next_up() {
+            Some(n) => (
+                format!(
+                    "{} {} at {}",
+                    icon(n.day.block.kind),
+                    title(n),
+                    clock(n.slot.start)
+                ),
+                "waiting",
             ),
-            "waiting",
-        )
-    } else {
-        return empty();
+            None => return empty(),
+        },
     };
     serde_json::json!({
         "text": format!("{SEP} {text}"),
@@ -316,7 +379,7 @@ fn kind_class(kind: Kind) -> &'static str {
     }
 }
 
-/// Every block with its times, the current one in bold, and the goal.
+/// Every block with its times, the running one in bold, and the goal.
 fn tooltip(snap: &Snapshot, day: &PlanDay, now: i64) -> String {
     let mut lines = Vec::new();
     if day.has_goal() {
@@ -324,9 +387,10 @@ fn tooltip(snap: &Snapshot, day: &PlanDay, now: i64) -> String {
     }
     for b in &day.blocks {
         let mark = match b.state {
-            State::Current => "▶",
+            State::Running => "▶",
+            State::Due => "→",
             _ if b.followed() => "✓",
-            _ if b.day.skipped => "–",
+            State::Missed => "✗",
             _ => "  ",
         };
         let detail = block_detail(b, now);
@@ -342,21 +406,21 @@ fn tooltip(snap: &Snapshot, day: &PlanDay, now: i64) -> String {
                 escape(&detail)
             ));
         }
-        if b.state == State::Current {
+        if matches!(b.state, State::Running | State::Due) {
             line = format!("<b>{line}</b>");
         }
         lines.push(line);
     }
     lines.push(String::new());
     lines.push(
-        "<span color='#6c7086'>click: open · right-click: next block · scroll: ±5 min</span>"
+        "<span color='#6c7086'>click: open · right-click: start the next block · middle-click: stop</span>"
             .to_owned(),
     );
     lines.join("\n")
 }
 
-/// Sends a notification and plays a sound when a new block starts, and once when the plan is
-/// over; never twice for the same block, even across restarts.
+/// When a block's time comes, sends a notification with a sound and a Start button; once more
+/// when the plan is over. Never twice for the same block, even across restarts.
 fn notify_block_change(session: &Session, snap: &Snapshot) -> Result<()> {
     let Some(day) = &snap.day_plan else {
         return Ok(());
@@ -364,32 +428,29 @@ fn notify_block_change(session: &Session, snap: &Snapshot) -> Result<()> {
     if snap.holiday_today() {
         return Ok(());
     }
-    let started = day.blocks.iter().any(|b| b.state != State::Upcoming);
-    let (key, summary, body, ord) = match day.current() {
-        Some(b) => {
-            let title = snap.block_title(&b.day);
-            let mut body = format!("{} until {}", b.day.block.kind.label(), clock(b.slot.end));
-            if let Target::Auto = b.day.block.target
-                && b.day.picked.is_none()
-            {
-                body.push_str(" · pick something to study");
-            }
-            if let Some(next) = day.blocks.get(b.ord + 1) {
+    let (key, summary, body, ord) = match day.due() {
+        Some(d) => {
+            let title = snap.block_title(&d.day);
+            let mut body = format!(
+                "{} {}–{}",
+                d.day.block.kind.label(),
+                clock(d.slot.start),
+                clock(d.slot.end)
+            );
+            if let Some(r) = day.running() {
                 body.push_str(&format!(
-                    "\nNext: {} {}",
-                    clock(next.slot.start),
-                    snap.block_title(&next.day)
+                    "\n{} is still running; starting {title} ends it.",
+                    snap.block_title(&r.day)
                 ));
             }
             (
-                // With the start, so a block that starts again after Keep going is announced again.
-                format!("{}#{}#{}", snap.today, b.ord, b.slot.start),
-                format!("{} · {title}", clock(b.slot.start)),
+                format!("{}#{}", snap.today, d.ord),
+                format!("Time for {title}"),
                 body,
-                Some(b.ord),
+                Some((d.ord, title)),
             )
         }
-        None if started && day.next_up().is_none() => (
+        None if day.is_over() && day.blocks.iter().any(|b| b.ran.is_some()) => (
             format!("{}#end", snap.today),
             "Today’s plan is done".to_owned(),
             day.progress_text(),
@@ -428,13 +489,13 @@ fn play_sound() {
     }
 }
 
-/// Shows the notification and waits for its buttons: keep going on the block before (adds 15
-/// minutes to it), skip the new block, or open the Plan page.
+/// Shows the notification and waits for its buttons: start the block whose time it is, or open
+/// the Plan page.
 fn show_notification(
     summary: &str,
     body: &str,
     date: chrono::NaiveDate,
-    ord: Option<usize>,
+    block: Option<(usize, String)>,
 ) -> Result<()> {
     let mut n = notify_rust::Notification::new();
     n.appname("patrak")
@@ -442,27 +503,20 @@ fn show_notification(
         .body(body)
         .icon("alarm-symbolic")
         .action("default", "Open plan");
-    if let Some(ord) = ord {
-        if ord > 0 {
-            n.action("keep", "Keep going +15 min");
-        }
-        n.action("skip", "Skip this block");
+    if let Some((_, title)) = &block {
+        n.action("start", &format!("Start {title}"));
     }
     let handle = n.show()?;
     handle.wait_for_action(|action| {
         let result = (|| -> Result<()> {
-            match (action, ord) {
+            match (action, &block) {
                 ("default", _) => {
                     let exe = std::env::current_exe()?;
                     Command::new(exe).args(["gui", "--page", "plan"]).spawn()?;
                 }
-                ("keep", Some(ord)) => {
+                ("start", Some((ord, _))) => {
                     let s = Session::open()?;
-                    dayplan::extend_block(&s.conn, date, ord - 1, 15)?;
-                }
-                ("skip", Some(ord)) => {
-                    let s = Session::open()?;
-                    dayplan::skip(&s.conn, &s.cfg, date, ord, config::now())?;
+                    dayplan::start(&s.conn, date, *ord, config::now())?;
                 }
                 _ => {}
             }

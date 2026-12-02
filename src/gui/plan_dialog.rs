@@ -1,12 +1,11 @@
 //! Editing a plan: a template, or today's blocks. Each block is a row of its kind, what it's
-//! spent on, an optional name, its length and an optional fixed start.
+//! spent on, an optional name and its length in hours. Blocks start on the half hour.
 
 use super::App;
 use super::widgets::{dialog_with_header, isolate, label};
 use adw::prelude::*;
-use chrono::NaiveTime;
-use patrak::config::parse_hhmm;
-use patrak::dayplan::{self, Block, Kind, Target, Template};
+use chrono::{Datelike, NaiveTime, Timelike};
+use patrak::dayplan::{self, Block, Kind, Target, Template, WEEK, Weekdays};
 use patrak::db;
 use patrak::progress::Snapshot;
 use std::cell::RefCell;
@@ -70,7 +69,8 @@ struct Editor {
     blocks: RefCell<Vec<Block>>,
     options: Vec<(String, Target)>,
     list: gtk::ListBox,
-    start: adw::EntryRow,
+    /// The first block's hour; blocks start on the half hour.
+    start: adw::ComboRow,
     /// Each row's start time, updated as blocks change.
     times: RefCell<Vec<gtk::Label>>,
     total: gtk::Label,
@@ -96,32 +96,19 @@ impl Editor {
     /// Shows when each block starts and how long the plan runs.
     fn update_times(&self) {
         let blocks = self.blocks.borrow();
-        let start = parse_hhmm(&self.start.text());
         let times = self.times.borrow();
-        let Some(start) = start else {
-            for t in times.iter() {
-                t.set_label("");
-            }
-            self.total.set_label("Give the start as HH:MM, like 10:30");
-            return;
-        };
-        let mut t = start;
-        let mut minutes = 0;
+        let mut t = hour_start(self.start.selected());
+        let mut hours = 0;
         for (i, b) in blocks.iter().enumerate() {
-            if let Some(p) = b.pinned.filter(|_| i > 0) {
-                t = p;
-            }
             if let Some(label) = times.get(i) {
                 label.set_label(&t.format("%H:%M").to_string());
             }
-            t += chrono::Duration::minutes(b.minutes);
-            minutes += b.minutes;
+            t += chrono::Duration::hours(b.hours());
+            hours += b.hours();
         }
         self.total.set_label(&format!(
-            "{} blocks  ·  {}h{:02} of blocks  ·  ends at {}",
+            "{} blocks  ·  {hours}h  ·  ends at {}",
             blocks.len(),
-            minutes / 60,
-            minutes % 60,
             t.format("%H:%M")
         ));
     }
@@ -174,30 +161,11 @@ impl Editor {
             .hexpand(true)
             .build();
 
-        let minutes = gtk::SpinButton::with_range(5.0, 600.0, 5.0);
-        minutes.set_value(block.minutes as f64);
-        minutes.set_tooltip_text(Some("Minutes"));
-        minutes.set_valign(gtk::Align::Center);
-
-        let pin = gtk::Entry::builder()
-            .text(
-                block
-                    .pinned
-                    .map(|p| p.format("%H:%M").to_string())
-                    .unwrap_or_default(),
-            )
-            .placeholder_text("at")
-            .width_chars(5)
-            .max_width_chars(5)
-            .tooltip_text(
-                "A fixed start, HH:MM (optional): the block starts then whatever comes before",
-            )
-            .build();
-        // The first block starts with the plan; keep the space so the columns line up.
-        if i == 0 {
-            pin.set_sensitive(false);
-            pin.set_opacity(0.0);
-        }
+        let hours = gtk::SpinButton::with_range(1.0, 12.0, 1.0);
+        hours.set_value(block.hours().max(1) as f64);
+        hours.set_tooltip_text(Some("Hours"));
+        hours.set_valign(gtk::Align::Center);
+        let hours_label = label("h", &["dim-label"]);
 
         let up = flat_icon("go-up-symbolic", "Move up");
         up.set_sensitive(i > 0);
@@ -209,8 +177,8 @@ impl Editor {
         line.append(&kinds);
         line.append(&targets);
         line.append(&name);
-        line.append(&minutes);
-        line.append(&pin);
+        line.append(&hours);
+        line.append(&hours_label);
         line.append(&up);
         line.append(&down);
         line.append(&delete);
@@ -242,23 +210,9 @@ impl Editor {
             }
         });
         let weak = Rc::downgrade(self);
-        minutes.connect_value_changed(move |s| {
+        hours.connect_value_changed(move |s| {
             if let Some(ed) = weak.upgrade() {
-                ed.blocks.borrow_mut()[i].minutes = s.value().round() as i64;
-                ed.update_times();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        pin.connect_changed(move |e| {
-            if let Some(ed) = weak.upgrade() {
-                let text = e.text();
-                let parsed = parse_hhmm(&text);
-                if text.trim().is_empty() || parsed.is_some() {
-                    e.remove_css_class("error");
-                } else {
-                    e.add_css_class("error");
-                }
-                ed.blocks.borrow_mut()[i].pinned = parsed;
+                ed.blocks.borrow_mut()[i].minutes = s.value().round() as i64 * 60;
                 ed.update_times();
             }
         });
@@ -338,6 +292,11 @@ fn text_factory(max_chars: Option<i32>) -> gtk::SignalListItemFactory {
     factory
 }
 
+/// Half past `hour`: when a plan starting in that hour starts.
+fn hour_start(hour: u32) -> NaiveTime {
+    NaiveTime::from_hms_opt(hour.min(23), dayplan::BLOCK_MINUTE, 0).unwrap_or(NaiveTime::MIN)
+}
+
 fn flat_icon(icon: &str, tooltip: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .icon_name(icon)
@@ -360,41 +319,46 @@ pub fn show(app: &Rc<App>, editing: Editing) {
     if today && today_plan.is_none() {
         return;
     }
-    let (start, blocks): (String, Vec<Block>) = match (&template, today_plan) {
-        (Some(t), _) if !today => (t.start.format("%H:%M").to_string(), t.blocks.clone()),
+    let (start_hour, blocks): (u32, Vec<Block>) = match (&template, today_plan) {
+        (Some(t), _) if !today => (t.start.hour(), t.blocks.clone()),
         (_, Some(day)) if today => (
             day.blocks
                 .first()
-                .map(|b| dayplan::clock(b.slot.start))
-                .unwrap_or_else(|| "10:30".into()),
+                .and_then(|b| chrono::DateTime::from_timestamp(b.slot.start, 0))
+                .map_or(10, |t| t.with_timezone(&chrono::Local).hour()),
             day.blocks.iter().map(|b| b.day.block.clone()).collect(),
         ),
-        _ => ("10:30".to_owned(), dayplan::example_blocks()),
+        _ => (10, dayplan::example_blocks()),
     };
 
     let name = adw::EntryRow::builder()
         .title("Name")
         .text(template.as_ref().map_or("", |t| t.name.as_str()))
         .build();
-    let start_row = adw::EntryRow::builder()
+    let hour_names: Vec<String> = (0..24)
+        .map(|h| hour_start(h).format("%H:%M").to_string())
+        .collect();
+    let hour_names: Vec<&str> = hour_names.iter().map(String::as_str).collect();
+    let start_row = adw::ComboRow::builder()
         .title("First block starts at")
-        .text(&start)
+        .subtitle("Blocks start on the half hour")
+        .model(&gtk::StringList::new(&hour_names))
+        .selected(start_hour)
         .build();
-    let every_day = adw::SwitchRow::builder()
-        .title("Use every day")
-        .subtitle("New days start with this plan")
-        .active(match &template {
-            Some(t) => t.is_default,
-            None => snap.templates.iter().all(|t| !t.is_default),
-        })
-        .build();
+    // A new plan takes the days no other plan has.
+    let id = template.as_ref().map(|t| t.id);
+    let days = template.as_ref().map_or_else(
+        || Weekdays(!snap.templates.iter().fold(0, |all, t| all | t.days.0) & Weekdays::ALL.0),
+        |t| t.days,
+    );
+    let (days_row, day_buttons) = days_row(&snap.templates, id, days);
     let head = adw::PreferencesGroup::new();
     if !today {
         head.add(&name);
     }
     head.add(&start_row);
     if !today {
-        head.add(&every_day);
+        head.add(&days_row);
     } else {
         head.set_description(Some(
             "Changes today only. A block that stays the same keeps what was done in it.",
@@ -417,7 +381,7 @@ pub fn show(app: &Rc<App>, editing: Editing) {
     });
     editor.render();
     let ed = editor.clone();
-    start_row.connect_changed(move |_| ed.update_times());
+    start_row.connect_selected_notify(move |_| ed.update_times());
 
     let add = gtk::Button::builder()
         .child(
@@ -485,30 +449,23 @@ pub fn show(app: &Rc<App>, editing: Editing) {
         header.pack_start(&delete);
     }
 
-    let (weak, d, id) = (Rc::downgrade(app), dialog.clone(), template.map(|t| t.id));
+    let (weak, d) = (Rc::downgrade(app), dialog.clone());
     save.connect_clicked(move |_| {
         let Some(app) = weak.upgrade() else { return };
-        let Some(start): Option<NaiveTime> = parse_hhmm(&start_row.text()) else {
-            error.set_label("Give the start as HH:MM, like 10:30.");
-            error.set_visible(true);
-            return;
-        };
+        let start = hour_start(start_row.selected());
+        let mut days = Weekdays::default();
+        for (day, button) in WEEK.iter().zip(&day_buttons) {
+            days.set(*day, button.is_active());
+        }
         let blocks = editor.blocks.borrow().clone();
         let cfg = app.cfg.borrow().clone();
         let result = db::open(&app.paths.db()).and_then(|conn| {
             if today {
                 dayplan::set_day_blocks(&conn, &cfg, cfg.today(), start, &blocks)
             } else {
-                dayplan::save_template(
-                    &conn,
-                    id,
-                    &name.text(),
-                    start,
-                    every_day.is_active(),
-                    &blocks,
-                )?;
-                // A new everyday plan applies to today too when today has none.
-                if id.is_none() && every_day.is_active() {
+                dayplan::save_template(&conn, id, &name.text(), start, days, &blocks)?;
+                // A plan for today's weekday applies to today too when today has none.
+                if days.contains(cfg.today().weekday()) {
                     dayplan::ensure_day(&conn, &cfg, cfg.today())?;
                 }
                 Ok(())
@@ -526,6 +483,41 @@ pub fn show(app: &Rc<App>, editing: Editing) {
         }
     });
     dialog.present(Some(&app.window));
+}
+
+/// The weekdays a plan is used on: a toggle for each day, Monday first. A day another plan has
+/// names it in its tooltip and moves to this plan when saved.
+fn days_row(
+    templates: &[Template],
+    id: Option<i64>,
+    days: Weekdays,
+) -> (adw::ActionRow, Vec<gtk::ToggleButton>) {
+    let row = adw::ActionRow::builder()
+        .title("Days")
+        .subtitle("New days on these weekdays start with this plan")
+        .build();
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    line.add_css_class("linked");
+    line.set_valign(gtk::Align::Center);
+    let buttons: Vec<gtk::ToggleButton> = WEEK
+        .iter()
+        .map(|&day| {
+            let other = templates
+                .iter()
+                .find(|t| Some(t.id) != id && t.days.contains(day));
+            let b = gtk::ToggleButton::builder()
+                .label(dayplan::day_name(day))
+                .active(days.contains(day))
+                .build();
+            if let Some(t) = other {
+                b.set_tooltip_text(Some(&format!("Now used by {}", t.name)));
+            }
+            line.append(&b);
+            b
+        })
+        .collect();
+    row.add_suffix(&line);
+    (row, buttons)
 }
 
 fn confirm_delete(app: &Rc<App>, dialog: &adw::Dialog, template: &Template) {

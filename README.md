@@ -118,52 +118,58 @@ patrak project patrak 3  # set a project's daily goal; 0 turns it off
 
 ## Day plan
 
-Split the day into blocks of study, work and free time on the **Plan** page, for example an hour of
-a course, an hour off, an hour of a book, and so on, ending with two hours of video editing.
+Split the day into hour blocks of study, work and free time on the **Plan** page. For example: an
+hour of a course, an hour off, an hour of a book, and so on, ending with two hours of video
+editing.
 
-- **Plans.** A plan is a reusable template: a start time and a list of blocks. Make one with
-  **New Plan** in the list button on the Plan page. The plan marked **Use every day** is copied to
-  each new day. Pick another for today with **Use Today**, or change only today's blocks with the
-  pencil button.
+- **Plans.** A plan is a reusable template: the hour its first block starts, the weekdays it's
+  for and a list of blocks. Make one with **New Plan** in the list button on the Plan page, and
+  pick its **Days**: one plan for Sunday to Thursday and a weekend plan for Friday and Saturday,
+  say. Each new day starts with the plan for its weekday; a weekday belongs to one plan, so
+  giving it to a plan takes it from the other. Pick another plan for today with **Use Today**,
+  or change only today's blocks with the pencil button.
 - **Blocks.** Each block has a kind (study, work or free time), what it's spent on, an optional
-  name and a length. A block can follow a course, a book, a project, a habit, or nothing.
-  **Most needed** picks, when the block starts, a course with a deadline that still needs time
-  today. Without one, it picks the course or book from the day's other blocks with the least time
-  today.
-- **Times.** Times follow from the start and the blocks' lengths. They move only when you
-  change them:
-  - **Start Now** starts the first block now.
-  - **Next** ends the running block now.
-  - **+** adds 15 minutes.
-  - **Skip** skips a block.
-  - The alarm button gives a block a fixed start, such as recording at 22:30, whatever came
-    before it.
-  - Times after midnight belong to the same day, until `day_starts_at`.
-- **Followed blocks.** A study or work block is followed when ¾ of it went to what it's for:
-  - a course: mpv watch time during the block;
-  - a book: minutes the book was open in zathura during the block;
-  - a project: a commit during the block;
-  - a habit or nothing: the minutes you log on it. Logging a habit block also adds them to the
-    habit.
+  name and a length in whole hours. A block can follow a course, a book, a project, a habit, or
+  nothing. **Most needed** picks, when the block starts, a course with a deadline that still
+  needs time today. Without one, it picks the course or book from the day's other blocks with
+  the least time today.
+- **A fixed timetable.** Blocks start on the half hour (10:30, 11:30, …) and their times never
+  move. Times after midnight belong to the same day, until `day_starts_at`.
+- **You start every block.** Nothing starts by itself. When a block's time comes, you get a
+  notification with a **Start** button, and the bar shows it as due. Starting a block ends the
+  one that was running.
+- **Starting late.** A block started late has until the next block's time. If tokio is due at
+  13:30 and you start it at 13:44, it has 46 minutes, until 14:30. Started early, a block keeps
+  its whole hour. **Stop** ends the running block without starting another.
+- **Followed blocks.** A study or work block is followed when ¾ of its time went to what it's
+  for:
+  - a course: mpv watch time while it ran;
+  - a book: minutes the book was open in zathura while it ran;
+  - a project: a commit while it ran;
+  - a habit or nothing: the minutes you log on it. When such a block ends, because you started
+    the next one or stopped it, the time it ran is logged by itself (a resumed block adds the
+    time since you resumed it); change it with the log button. Logging a habit block also adds
+    the minutes to the habit.
+  A block that was never started isn't followed.
 - **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
   never counts. On a holiday the plan isn't a goal.
 
 ```sh
-patrak plan              today's blocks
-patrak plan start [HH:MM]
-patrak plan next         # or: skip
-patrak plan extend [15]  # negative shortens the block
-patrak plan done [min]   # log a habit block or a block without a target
-patrak plan use <name>   # use another plan today
+patrak plan              today's blocks, numbered
+patrak plan start        start the block whose time it is (or the next one), ending the running one
+patrak plan start 9      # or by name: patrak plan start tokio
+patrak plan stop         stop the running block
+patrak plan done [min]   log the running habit block, or a block without a target
+patrak plan use <name>   use another plan today
 patrak plan templates
 ```
 
 ### Waybar
 
-`patrak bar` keeps printing the current block for a waybar `custom` module, and when a block
-starts it sends a notification with a sound. The notification's buttons are **Keep going +15 min**
-(on the block before) and **Skip this block**. The bar syncs every minute, so book blocks see the
-time zathura is open even when the window is closed.
+`patrak bar` keeps printing the running block and its minutes left for a waybar `custom` module.
+It shows the next block to start, how late it is, and time past a block's end. When a block's
+time comes, it sends a notification with a sound and a **Start** button. The bar syncs every
+minute, so book blocks see the time zathura is open even when the window is closed.
 
 ```jsonc
 "custom/patrak": {
@@ -171,14 +177,17 @@ time zathura is open even when the window is closed.
     "return-type": "json",
     "restart-interval": 10,
     "on-click": "~/.cargo/bin/patrak gui --page plan",
-    "on-click-right": "~/.cargo/bin/patrak plan next",
-    "on-scroll-up": "~/.cargo/bin/patrak plan extend 5",
-    "on-scroll-down": "~/.cargo/bin/patrak plan extend -5"
+    "on-click-right": "~/.cargo/bin/patrak plan start",
+    "on-click-middle": "~/.cargo/bin/patrak plan stop"
 }
 ```
 
-Add `"custom/patrak"` to one of the module lists. The module's class is `study`, `work`, `free`,
-or `waiting` (before the first block), so `#custom-patrak.study` and the others can be styled.
+Add `"custom/patrak"` to one of the module lists. The module's class can be styled with
+`#custom-patrak.study` and the like:
+- `study`, `work` or `free` while a block runs;
+- `due` when a block is waiting to be started;
+- `late` when the running block is past its time and the next one is due;
+- `waiting` before the first block.
 
 ## Holidays
 
@@ -283,7 +292,7 @@ patrak habit <h> [n]     log a habit: n sets today's amount, +n or -n changes it
 patrak projects          git projects: today's commits against each goal
 patrak project <p> [n]   show a project, or set its daily goal in commits
 patrak holiday [on|off]  make today a holiday (goals off, streak kept), or toggle it
-patrak plan [start|next|skip|extend|done|use|templates]   today's day plan
+patrak plan [start|stop|done|use|templates]   today's day plan: start blocks by hand
 patrak bar               the current plan block for waybar (runs until stopped)
 patrak stats             heatmap, streaks, weekly totals
 patrak sync -v           rescan and show what changed

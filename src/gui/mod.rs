@@ -86,16 +86,12 @@ pub enum Action {
     StopAllDownloads,
     ResumeAllDownloads,
     OpenUrl(String),
-    /// Start today's plan now.
-    PlanStart,
-    /// End the current block now.
-    PlanNext,
-    /// Skip a block, or stop skipping it.
-    PlanSkip(usize),
-    /// Add minutes to the current block.
-    PlanExtend(i64),
-    /// Give a block a fixed start, or clear it.
-    PlanPin(usize, Option<chrono::NaiveTime>),
+    /// Start a block of today's plan now, ending the running one.
+    PlanStart(usize),
+    /// Start the block whose time it is, or the next one.
+    PlanStartNext,
+    /// Stop the running block.
+    PlanStop,
     /// Log minutes spent on a block.
     PlanLog(usize, i64),
     /// Use a template for today.
@@ -119,6 +115,7 @@ const CSS: &str = "
 .stat-card { padding: 14px 18px; }
 levelbar.goal block { min-height: 14px; border-radius: 7px; }
 row.plan-current { background-color: alpha(@accent_bg_color, 0.18); }
+row.plan-due { box-shadow: inset 3px 0 @warning_color; }
 ";
 
 /// Loaded above the user's own gtk.css, whose `button:checked` would otherwise paint the
@@ -566,27 +563,15 @@ impl App {
             Action::ClearDownloads => download_dialog::confirm_clear_history(self),
             Action::StopAllDownloads => self.downloads.stop_all(),
             Action::ResumeAllDownloads => download_dialog::resume_all(self),
-            Action::PlanStart => {
-                self.plan_change("start the plan", |conn, _, today| {
-                    patrak::dayplan::start(conn, today, config::now())
-                });
-            }
-            Action::PlanNext => self.plan_change("move on", |conn, cfg, today| {
-                patrak::dayplan::next(conn, cfg, today, config::now(), false)
+            Action::PlanStart(ord) => self.plan_change("start the block", move |conn, _, today| {
+                patrak::dayplan::start(conn, today, ord, config::now())
             }),
-            Action::PlanSkip(ord) => self.plan_change("skip the block", move |conn, cfg, today| {
-                patrak::dayplan::skip(conn, cfg, today, ord, config::now())
+            Action::PlanStartNext => self.plan_change("start the block", |conn, cfg, today| {
+                patrak::dayplan::start_next(conn, cfg, today, config::now()).map(drop)
             }),
-            Action::PlanExtend(minutes) => {
-                self.plan_change("extend the block", move |conn, cfg, today| {
-                    patrak::dayplan::extend(conn, cfg, today, config::now(), minutes)
-                });
-            }
-            Action::PlanPin(ord, time) => {
-                self.plan_change("set the time", move |conn, cfg, today| {
-                    patrak::dayplan::pin(conn, cfg, today, ord, time)
-                });
-            }
+            Action::PlanStop => self.plan_change("stop the block", |conn, _, today| {
+                patrak::dayplan::stop(conn, today, config::now())
+            }),
             Action::PlanLog(ord, minutes) => {
                 self.plan_change("log the block", move |conn, _, today| {
                     patrak::dayplan::log(conn, today, ord, minutes)

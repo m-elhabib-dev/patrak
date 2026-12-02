@@ -264,6 +264,20 @@ CREATE TABLE reading_log (
 );
 ";
 
+/// Version 9: day plan blocks are started by hand; the timetable itself never moves.
+const SCHEMA_V9: &str = "
+ALTER TABLE day_plan_blocks ADD COLUMN started_at INTEGER;
+";
+
+/// Version 10: each plan template is used on the weekdays in `days`, bits from Monday (1) to
+/// Sunday (64); the template that was used every day keeps all of them. A day plan block
+/// remembers when it was resumed, so its time is saved from then when it ends.
+const SCHEMA_V10: &str = "
+ALTER TABLE plan_templates ADD COLUMN days INTEGER NOT NULL DEFAULT 0;
+UPDATE plan_templates SET days = 127 WHERE is_default;
+ALTER TABLE day_plan_blocks ADD COLUMN resumed_at INTEGER;
+";
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -321,6 +335,16 @@ fn init(conn: &Connection) -> Result<()> {
     if version < 8 {
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"
+        ))?;
+    }
+    if version < 9 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"
+        ))?;
+    }
+    if version < 10 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"
         ))?;
     }
     Ok(())
