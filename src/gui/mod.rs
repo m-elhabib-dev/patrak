@@ -117,10 +117,11 @@ row.plan-due { box-shadow: inset 3px 0 @warning_color; }
 ";
 
 /// Loaded above the user's own gtk.css, whose `button:checked` would otherwise paint the
-/// holiday button in the theme's accent colour. The tabs are also tighter, so all eight labels
-/// fit at the default window width.
-const HOLIDAY_CSS: &str = "
+/// holiday button in the theme's accent colour, and the bars of followed blocks too. The tabs are
+/// also tighter, so all eight labels fit at the default window width.
+const OVERRIDE_CSS: &str = "
 button.holiday:checked { background-color: @purple_3; color: white; }
+progressbar.followed > trough > progress { background-image: none; background-color: @success_bg_color; }
 button.holiday:checked:hover { background-color: shade(@purple_3, 1.1); }
 viewswitcher button.toggle > stack > box.wide { padding-left: 6px; padding-right: 6px; border-spacing: 4px; }
 ";
@@ -137,7 +138,7 @@ pub fn run(page: Option<String>) {
         };
         for (css, priority) in [
             (CSS, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION),
-            (HOLIDAY_CSS, gtk::STYLE_PROVIDER_PRIORITY_USER + 1),
+            (OVERRIDE_CSS, gtk::STYLE_PROVIDER_PRIORITY_USER + 1),
         ] {
             let provider = gtk::CssProvider::new();
             provider.load_from_string(css);

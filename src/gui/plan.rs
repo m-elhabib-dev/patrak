@@ -109,7 +109,7 @@ impl PlanPage {
         content.append(&header);
 
         let hint = label(
-            "Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. A study or work block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one.",
+            "Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. A study or work block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one: its bar is then full and green.",
             &["dim-label", "caption"],
         );
         let (blocks_box, list) = section("Blocks");
@@ -284,12 +284,15 @@ fn block_row(
         kind.label().to_owned(),
     ];
     let title = snap.block_title(&b.day);
+    // Once a study or work block ran, the detail names the course, book or project it's spent on.
+    let named = b.ran.is_some() && b.counts() && !b.day.target().is_logged();
     if let Some(target) = snap.target_name(b.day.target())
         && target != title
+        && !named
     {
         sub.push(target);
     }
-    let detail = block_detail(b, now);
+    let detail = block_detail(snap, b, now);
     if !detail.is_empty() {
         sub.push(detail);
     }
@@ -309,11 +312,14 @@ fn block_row(
         _ => {}
     }
 
-    // How much of its time went to it, for study and work.
-    if b.ran.is_some() && b.counts() {
-        let bar = progress(b.share(), 70);
+    // How close it is to being followed, for study and work; empty when skipped.
+    if b.counts() && (b.ran.is_some() || b.state == State::Missed) {
+        let bar = progress(b.progress(), 70);
         bar.set_tooltip_text(Some(if b.followed() {
-            "Followed"
+            bar.add_css_class("followed");
+            "Followed: at least ¾ of its time went to it"
+        } else if b.state == State::Running {
+            "Full when ¾ of its time went to it"
         } else {
             "Not followed: under ¾ of its time went to it"
         }));

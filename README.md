@@ -152,9 +152,12 @@ editing.
   - a course: mpv watch time while it ran;
   - a book: minutes the book was open in zathura while it ran;
   - a project: a commit while it ran;
-  - a habit or nothing: the time it ran, logged by itself when it ends (`patrak plan done`
+  - a habit or nothing: the time it ran, saved by itself when it ends (`patrak plan done`
     changes it). A habit block also adds the minutes to the habit.
   A block that was never started isn't followed.
+- **Bars.** A study or work block's bar fills as that time is spent on it, and is full and green
+  once the block is followed. The text next to it says how far it is, such as "10 of 35 min on
+  tokio". A skipped block's bar is empty, and free time has none.
 - **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
   never counts. On a holiday the plan isn't a goal.
 

@@ -285,6 +285,24 @@ impl DayBlock {
         self.started_at.is_some() && self.ended_at.is_none()
     }
 
+    /// The minutes logged once it has run until `end`, for a block logged by hand: those it ran,
+    /// or those already logged if more. A block resumed (in older versions) adds the minutes since
+    /// it was resumed. Measured blocks and free time without a target stay as they are.
+    fn logged_until(&self, end: i64) -> i64 {
+        let target = self.target();
+        let Some(start) = self.started_at else {
+            return self.logged;
+        };
+        if !target.is_logged() || (*target == Target::None && !self.block.kind.counts()) {
+            return self.logged;
+        }
+        let minutes = |from: i64| ((end - from).max(0) + 30) / 60;
+        match self.resumed_at {
+            Some(resumed) => self.logged + minutes(resumed),
+            None => self.logged.max(minutes(start)),
+        }
+    }
+
     /// When it started, unless it ended before its time `slot` began (started early and left at
     /// once, in older versions), which counts as never started.
     fn started_in(&self, slot: Slot) -> Option<i64> {
@@ -490,6 +508,20 @@ impl BlockStatus {
         (self.done / length).clamp(0.0, 1.0)
     }
 
+    /// 0 to 1: how close it is to being followed, full exactly when it is (for a block that
+    /// counts).
+    pub fn progress(&self) -> f64 {
+        if self.followed() {
+            return 1.0;
+        }
+        (self.share() / FOLLOWED_SHARE).min(1.0)
+    }
+
+    /// Whole minutes that must be spent on it for it to count as followed.
+    pub fn needed_minutes(&self) -> i64 {
+        (self.length() * FOLLOWED_SHARE - 1e-9).ceil().max(0.0) as i64
+    }
+
     pub fn followed(&self) -> bool {
         self.counts() && self.ran.is_some() && self.share() >= FOLLOWED_SHARE - 1e-9
     }
@@ -557,9 +589,15 @@ impl PlanDay {
                     _ if slot.start <= now => State::Due,
                     _ => State::Upcoming,
                 };
+                // The minutes of a block logged by hand are saved when it ends; until then they
+                // count as they pass.
+                let logged = match ran {
+                    Some(r) if day.ended_at.is_none() => day.logged_until(r.end),
+                    _ => day.logged,
+                };
                 BlockStatus {
                     ord,
-                    done: ran.map_or(0.0, |r| logs.minutes(day.target(), r, day.logged)),
+                    done: ran.map_or(0.0, |r| logs.minutes(day.target(), r, logged)),
                     day: day.clone(),
                     slot,
                     state,
@@ -1071,9 +1109,8 @@ pub fn stop(conn: &Connection, date: NaiveDate, now: i64) -> Result<()> {
     })
 }
 
-/// When a block logged by hand ends, logs the minutes it ran, as [`log`] does, so you don't have
-/// to log it yourself. A block resumed (in older versions) adds the minutes since it was resumed.
-/// Free time without a target is left alone, and minutes logged are never lowered.
+/// When a block logged by hand ends, logs the minutes it ran (see [`DayBlock::logged_until`]), as
+/// [`log`] does, so you don't have to log it yourself.
 fn save_time_spent(conn: &Connection, date: NaiveDate, ord: usize) -> Result<()> {
     let Some(plan) = day_plan(conn, date)? else {
         return Ok(());
@@ -1081,18 +1118,10 @@ fn save_time_spent(conn: &Connection, date: NaiveDate, ord: usize) -> Result<()>
     let Some(b) = plan.blocks.get(ord) else {
         return Ok(());
     };
-    let (Some(start), Some(end)) = (b.started_at, b.ended_at) else {
+    let Some(end) = b.ended_at else {
         return Ok(());
     };
-    let target = b.target();
-    if !target.is_logged() || (*target == Target::None && !b.block.kind.counts()) {
-        return Ok(());
-    }
-    let minutes = |from: i64| ((end - from).max(0) + 30) / 60;
-    let total = match b.resumed_at {
-        Some(resumed) => b.logged + minutes(resumed),
-        None => b.logged.max(minutes(start)),
-    };
+    let total = b.logged_until(end);
     if total > b.logged {
         log(conn, date, ord, total)?;
     }
@@ -1611,6 +1640,34 @@ mod tests {
         assert_eq!(p.blocks.len(), 15);
         let logged: Vec<i64> = p.blocks[..4].iter().map(|b| b.logged).collect();
         assert_eq!(logged, [30, 30, 30, 0]);
+    }
+
+    #[test]
+    fn the_bar_fills_live_and_is_full_when_followed() {
+        let mut p = plan();
+        let at_time = |p: &DayPlan, time| {
+            PlanDay::new(p, &Logs::default(), four(), ts(p, time)).blocks[3].clone()
+        };
+        // A habit block, 13:30–14:30, started 10 minutes late: 50 minutes, 38 needed.
+        p.blocks[3].started_at = Some(ts(&p, "13:40"));
+        let b = at_time(&p, "14:00");
+        assert_eq!(
+            (b.done, b.needed_minutes(), b.followed()),
+            (20.0, 38, false)
+        );
+        assert!((b.progress() - 20.0 / 37.5).abs() < 1e-9);
+        let b = at_time(&p, "14:17");
+        assert!(!b.followed() && b.progress() < 1.0);
+        let b = at_time(&p, "14:18");
+        assert!(b.followed() && b.progress() == 1.0);
+        // Once ended, what was saved counts.
+        p.blocks[3].ended_at = Some(ts(&p, "14:18"));
+        p.blocks[3].logged = 38;
+        assert_eq!(at_time(&p, "15:00").done, 38.0);
+        // A measured block doesn't count the time that passes.
+        p.blocks[2].started_at = Some(ts(&p, "12:30"));
+        let day = PlanDay::new(&p, &Logs::default(), four(), ts(&p, "13:00"));
+        assert_eq!((day.blocks[2].done, day.blocks[2].progress()), (0.0, 0.0));
     }
 
     #[test]

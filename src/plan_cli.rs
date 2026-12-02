@@ -5,7 +5,7 @@ use crate::cli::{bar, bold, dim, green, session};
 use anyhow::{Context, Result, bail};
 use patrak::Session;
 use patrak::config::{self, Config};
-use patrak::dayplan::{self, BlockStatus, Kind, PlanDay, State, clock};
+use patrak::dayplan::{self, BlockStatus, Kind, PlanDay, State, Target, clock};
 use patrak::db;
 use patrak::progress::Snapshot;
 use std::io::Write;
@@ -173,7 +173,7 @@ fn print_plan(snap: &Snapshot, now: i64) {
             b.day.block.kind.label().split(' ').next().unwrap_or("")
         );
         let title = snap.block_title(&b.day);
-        let detail = block_detail(b, now);
+        let detail = block_detail(snap, b, now);
         let pad = " ".repeat(22usize.saturating_sub(title.chars().count()));
         let line = format!(
             "{:>3} {mark} {times}  {kind}  {title}{pad}  {}",
@@ -188,9 +188,10 @@ fn print_plan(snap: &Snapshot, now: i64) {
     }
 }
 
-/// "started 13:44 · 16 min · 30m left", "12:42–13:30 · 48 min · 30 min on it", "skipped",
-/// "start now · 14m late". "on it" is the time measured on a course, book or project.
-pub fn block_detail(b: &BlockStatus, now: i64) -> String {
+/// "started 13:44 · 16 min · 30m left · 10 of 35 min on tokio", "12:42–13:30 · 48 min", "skipped",
+/// "start now · 14m late". The last part is what the block's bar shows: the minutes that count,
+/// out of those needed to follow it until it's followed.
+pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
     let mut parts = Vec::new();
     match b.state {
         State::Upcoming => {}
@@ -212,18 +213,38 @@ pub fn block_detail(b: &BlockStatus, now: i64) -> String {
                 });
             }
             parts.push(format!("{} min", b.ran_minutes()));
-            let target = b.day.target();
-            if b.counts() && !target.is_logged() {
-                parts.push(format!("{:.0} min on it", b.done));
-            } else if b.counts() && b.day.logged != b.ran_minutes() && b.state == State::Done {
-                parts.push(format!("{} min logged", b.day.logged));
-            }
             if b.state == State::Running {
                 parts.push(format!("{} left", minutes_text(b.left(now).max(0))));
+            }
+            if b.counts() {
+                parts.extend(counted_text(snap, b));
             }
         }
     }
     parts.join(" · ")
+}
+
+/// "10 of 35 min on tokio", or "48 min on tokio" once followed. Nothing for a followed block
+/// logged by hand whose minutes are just those it ran.
+fn counted_text(snap: &Snapshot, b: &BlockStatus) -> Option<String> {
+    let target = b.day.target();
+    let on = match target {
+        _ if target.is_logged() => "logged".to_owned(),
+        Target::Auto => "on it".to_owned(),
+        _ => snap
+            .target_name(target)
+            .map_or("on it".to_owned(), |name| format!("on {name}")),
+    };
+    if !b.followed() {
+        // Rounded down, so it never reads as enough before it is.
+        return Some(format!(
+            "{:.0} of {} min {on}",
+            b.done.floor(),
+            b.needed_minutes()
+        ));
+    }
+    let done = b.done.round() as i64;
+    (!target.is_logged() || done != b.ran_minutes()).then(|| format!("{done} min {on}"))
 }
 
 /// "24m" or "1h05".
@@ -392,7 +413,7 @@ fn tooltip(snap: &Snapshot, day: &PlanDay, now: i64) -> String {
             State::Missed => "✗",
             _ => "  ",
         };
-        let detail = block_detail(b, now);
+        let detail = block_detail(snap, b, now);
         let mut line = format!(
             "{mark} {}–{}  {}",
             clock(b.slot.start),
