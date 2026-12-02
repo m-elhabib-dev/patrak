@@ -20,10 +20,10 @@ const NOTIFIED: &str = "plan_notified";
 
 #[derive(clap::Subcommand)]
 pub enum PlanCmd {
-    /// Start a block now, ending the running one: the block whose time it is by default, or one
-    /// given by its number or name
+    /// Start the block whose time it is now, ending the running one (only that block can
+    /// start; naming it by number or name is optional)
     Start { block: Option<String> },
-    /// Stop the running block without starting another
+    /// Stop the running block without starting another; it can't start again
     Stop,
     /// Log minutes done on the running block, for habits and blocks without a course, book or
     /// project (its whole time by default)
@@ -188,12 +188,13 @@ fn print_plan(snap: &Snapshot, now: i64) {
     }
 }
 
-/// "started 13:44 · 30 of 46 min · 24m left", "not started", "start now · 14m late".
+/// "started 13:44 · 16 min · 30m left", "12:42–13:30 · 48 min · 30 min on it", "skipped",
+/// "start now · 14m late". "on it" is the time measured on a course, book or project.
 pub fn block_detail(b: &BlockStatus, now: i64) -> String {
     let mut parts = Vec::new();
     match b.state {
         State::Upcoming => {}
-        State::Missed => parts.push("not started".to_owned()),
+        State::Missed => parts.push("skipped".to_owned()),
         State::Due => {
             let late = (now - b.slot.start) / 60;
             parts.push(if late > 0 {
@@ -204,23 +205,21 @@ pub fn block_detail(b: &BlockStatus, now: i64) -> String {
         }
         State::Running | State::Done => {
             if let Some(ran) = b.ran {
-                let span = if b.state == State::Running {
+                parts.push(if b.state == State::Running {
                     format!("started {}", clock(ran.start))
                 } else {
                     format!("{}–{}", clock(ran.start), clock(ran.end))
-                };
-                parts.push(span);
+                });
             }
-            if b.counts() {
-                parts.push(format!("{:.0} of {:.0} min", b.done, b.length()));
+            parts.push(format!("{} min", b.ran_minutes()));
+            let target = b.day.target();
+            if b.counts() && !target.is_logged() {
+                parts.push(format!("{:.0} min on it", b.done));
+            } else if b.counts() && b.day.logged != b.ran_minutes() && b.state == State::Done {
+                parts.push(format!("{} min logged", b.day.logged));
             }
             if b.state == State::Running {
-                let left = b.left(now);
-                parts.push(if left >= 0 {
-                    format!("{} left", minutes_text(left))
-                } else {
-                    format!("{} over", minutes_text(-left))
-                });
+                parts.push(format!("{} left", minutes_text(b.left(now).max(0))));
             }
         }
     }

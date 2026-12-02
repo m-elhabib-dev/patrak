@@ -135,29 +135,32 @@ editing.
   the least time today.
 - **A fixed timetable.** Blocks start on the half hour (10:30, 11:30, …) and their times never
   move. Times after midnight belong to the same day, until `day_starts_at`.
-- **You start every block.** Nothing starts by itself. When a block's time comes, you get a
-  notification with a **Start** button, and the bar shows it as due. Starting a block ends the
-  one that was running.
+- **One Start button.** Nothing starts by itself. When a block's time comes, you get a
+  notification with a **Start** button, the bar shows it as due, and the Plan page's **Start**
+  button starts it. Only the block whose time it is can start, and only once; starting it ends
+  the one that was running.
 - **Starting late.** A block started late has until the next block's time. If tokio is due at
-  13:30 and you start it at 13:44, it has 46 minutes, until 14:30. Started early, a block keeps
-  its whole hour. **Stop** ends the running block without starting another.
+  13:30 and you start it at 13:44, it has 46 minutes, until 14:30.
+- **Ending.** A block runs until its time is over at the latest, then stops by itself; the next
+  one doesn't start until you press Start. **Stop** ends the running block early. A block that
+  was started, even for a minute, is done and shows how long it ran.
+- **Skipped blocks.** A block whose time passed without being started is skipped. Finish a block
+  at 13:30 and come back at 15:25, and only the block of 14:30–15:30 can start; the ones in
+  between are skipped.
 - **Followed blocks.** A study or work block is followed when ¾ of its time went to what it's
   for:
   - a course: mpv watch time while it ran;
   - a book: minutes the book was open in zathura while it ran;
   - a project: a commit while it ran;
-  - a habit or nothing: the minutes you log on it. When such a block ends, because you started
-    the next one or stopped it, the time it ran is logged by itself (a resumed block adds the
-    time since you resumed it); change it with the log button. Logging a habit block also adds
-    the minutes to the habit.
+  - a habit or nothing: the time it ran, logged by itself when it ends (`patrak plan done`
+    changes it). A habit block also adds the minutes to the habit.
   A block that was never started isn't followed.
 - **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
   never counts. On a holiday the plan isn't a goal.
 
 ```sh
 patrak plan              today's blocks, numbered
-patrak plan start        start the block whose time it is (or the next one), ending the running one
-patrak plan start 9      # or by name: patrak plan start tokio
+patrak plan start        start the block whose time it is, ending the running one
 patrak plan stop         stop the running block
 patrak plan done [min]   log the running habit block, or a block without a target
 patrak plan use <name>   use another plan today

@@ -607,6 +607,8 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
     // Day plans: each one is a goal on its day, and today's is shown.
     let day_start = cfg.day_start();
     let now = config::now();
+    // A block left running stops when its time is over, and its time is saved.
+    dayplan::end_overdue(conn, now)?;
     let mut day_plans = dayplan::day_plans(conn)?;
     let logs = dayplan::Logs::load(conn)?;
     if let Some(plan) = day_plans.get_mut(&today) {

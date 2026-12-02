@@ -1,5 +1,6 @@
-//! The Plan page: today's timetable of blocks, what was done in each, and buttons to start and
-//! stop blocks, log them and pick a template. Nothing starts by itself.
+//! The Plan page: today's timetable of blocks, what was done in each, one button that starts
+//! the block whose time it is (or stops the running one), and the template list. Nothing starts
+//! by itself.
 
 use super::widgets::{done_mark, icon_button, label, page, pill_button, progress, row, section};
 use super::{Act, Action};
@@ -19,6 +20,8 @@ pub struct PlanPage {
     popover: gtk::Popover,
     /// Starts the block whose time it is.
     start: gtk::Button,
+    /// Stops the running block, when there's nothing to start.
+    stop: gtk::Button,
     edit: gtk::Button,
     list: gtk::ListBox,
     blocks_box: gtk::Box,
@@ -44,6 +47,14 @@ impl PlanPage {
         start.add_css_class("suggested-action");
         let a = act.clone();
         start.connect_clicked(move |_| a(Action::PlanStartNext));
+        let stop = gtk::Button::builder()
+            .label("Stop")
+            .tooltip_text("Stop the running block now; it can’t be started again")
+            .valign(gtk::Align::Center)
+            .build();
+        stop.add_css_class("pill");
+        let a = act.clone();
+        stop.connect_clicked(move |_| a(Action::PlanStop));
         let edit = gtk::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text("Change today’s blocks")
@@ -88,6 +99,7 @@ impl PlanPage {
         let title_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         title_line.append(&title);
         title_line.append(&start);
+        title_line.append(&stop);
         title_line.append(&edit);
         title_line.append(&menu);
         let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -97,7 +109,7 @@ impl PlanPage {
         content.append(&header);
 
         let hint = label(
-            "Blocks keep their times and never start by themselves. Starting a block ends the one running; started late, it has until the next block’s time. A study or work block counts as followed when ¾ of its time went to its course, book or project, or you logged it.",
+            "Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. A study or work block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one.",
             &["dim-label", "caption"],
         );
         let (blocks_box, list) = section("Blocks");
@@ -122,6 +134,7 @@ impl PlanPage {
             templates,
             popover,
             start,
+            stop,
             edit,
             list,
             blocks_box,
@@ -142,6 +155,7 @@ impl PlanPage {
             });
             self.overall.set_visible(false);
             self.start.set_visible(false);
+            self.stop.set_visible(false);
             self.edit.set_visible(false);
             self.blocks_box.set_visible(false);
             self.empty.set_visible(snap.templates.is_empty());
@@ -182,7 +196,7 @@ impl PlanPage {
             .set_visible(day.has_goal() && !snap.holiday_today());
         self.overall.set_value(day.share());
 
-        // The header button starts the block whose time it is, or the next one.
+        // The header button starts the block whose time it is, or stops the running one.
         let to_start = day.to_start();
         match to_start {
             Some(b) => {
@@ -198,6 +212,8 @@ impl PlanPage {
             }
             None => self.start.set_visible(false),
         }
+        self.stop
+            .set_visible(to_start.is_none() && day.running().is_some());
 
         self.list.remove_all();
         let to_start = to_start.map(|b| b.ord);
@@ -253,8 +269,8 @@ impl PlanPage {
     }
 }
 
-/// One block: its time in the timetable and title, what was done, and the buttons that fit its
-/// state. `to_start` is the block the header's Start button starts.
+/// One block: its time in the timetable and title, and what was done. Only the running block and
+/// the one to start get buttons: Play or Read for what they're spent on.
 fn block_row(
     b: &BlockStatus,
     snap: &Snapshot,
@@ -280,7 +296,7 @@ fn block_row(
     let r = row(&title, &sub.join("  ·  "));
     r.set_subtitle_lines(2);
 
-    if b.followed() {
+    if b.state == State::Done {
         r.add_prefix(&done_mark(true));
     } else {
         r.add_prefix(&gtk::Image::from_icon_name(kind.icon()));
@@ -293,12 +309,17 @@ fn block_row(
         _ => {}
     }
 
-    let ord = b.ord;
+    // How much of its time went to it, for study and work.
     if b.ran.is_some() && b.counts() {
-        r.add_suffix(&progress(b.share(), 70));
+        let bar = progress(b.share(), 70);
+        bar.set_tooltip_text(Some(if b.followed() {
+            "Followed"
+        } else {
+            "Not followed: under ¾ of its time went to it"
+        }));
+        r.add_suffix(&bar);
     }
-    // What the block is spent on, for the running block and the one to start.
-    if b.state == State::Running || to_start == Some(ord) {
+    if b.state == State::Running || to_start == Some(b.ord) {
         match b.day.target() {
             Target::Course(key) => {
                 if let Some(start) = snap
@@ -321,35 +342,6 @@ fn block_row(
             _ => {}
         }
     }
-    if b.counts() && b.day.target().is_logged() && b.state != State::Upcoming {
-        r.add_suffix(&log_button(b, act));
-    }
-    if b.state == State::Running {
-        r.add_suffix(&icon_button(
-            "media-playback-stop-symbolic",
-            "Stop this block",
-            act,
-            || Action::PlanStop,
-        ));
-    } else if b.state != State::Missed {
-        let (text, tooltip) = match b.state {
-            State::Done => ("Resume", "Carry on with this block, ending the one running"),
-            _ => ("Start", "Start this block now, ending the one running"),
-        };
-        let start = gtk::Button::builder()
-            .label(text)
-            .tooltip_text(tooltip)
-            .valign(gtk::Align::Center)
-            .build();
-        if to_start == Some(ord) {
-            start.add_css_class("suggested-action");
-        } else {
-            start.add_css_class("flat");
-        }
-        let act = act.clone();
-        start.connect_clicked(move |_| act(Action::PlanStart(ord)));
-        r.add_suffix(&start);
-    }
     r
 }
 
@@ -362,45 +354,4 @@ fn small_button(text: &str, act: &Act, action: impl Fn() -> Action + 'static) ->
     let act = act.clone();
     b.connect_clicked(move |_| act(action()));
     b
-}
-
-/// Logs minutes on a block tracked by hand; the popover starts at the whole block.
-fn log_button(b: &BlockStatus, act: &Act) -> gtk::MenuButton {
-    let length = b.length().round();
-    let spin = gtk::SpinButton::with_range(0.0, 600.0, 5.0);
-    spin.set_value(if b.day.logged > 0 {
-        b.day.logged as f64
-    } else {
-        length
-    });
-    let save = gtk::Button::builder().label("Log").build();
-    save.add_css_class("suggested-action");
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.append(&spin);
-    line.append(&label("min", &[]));
-    line.append(&save);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.append(&label("Minutes spent on it", &["heading"]));
-    content.append(&line);
-    let popover = gtk::Popover::builder().child(&content).build();
-    let (act, ord, p) = (act.clone(), b.ord, popover.clone());
-    save.connect_clicked(move |_| {
-        spin.update();
-        p.popdown();
-        act(Action::PlanLog(ord, spin.value().round() as i64));
-    });
-    let button = gtk::MenuButton::builder()
-        .icon_name("object-select-symbolic")
-        .tooltip_text(if b.day.logged > 0 {
-            "Logged — change it"
-        } else {
-            "Log the time spent"
-        })
-        .valign(gtk::Align::Center)
-        .popover(&popover)
-        .build();
-    if b.day.logged == 0 {
-        button.add_css_class("flat");
-    }
-    button
 }

@@ -88,12 +88,10 @@ pub enum Action {
     OpenUrl(String),
     /// Start a block of today's plan now, ending the running one.
     PlanStart(usize),
-    /// Start the block whose time it is, or the next one.
+    /// Start the block whose time it is.
     PlanStartNext,
     /// Stop the running block.
     PlanStop,
-    /// Log minutes spent on a block.
-    PlanLog(usize, i64),
     /// Use a template for today.
     PlanUse(i64),
     /// Edit a plan template; `None` makes a new one.
@@ -572,11 +570,6 @@ impl App {
             Action::PlanStop => self.plan_change("stop the block", |conn, _, today| {
                 patrak::dayplan::stop(conn, today, config::now())
             }),
-            Action::PlanLog(ord, minutes) => {
-                self.plan_change("log the block", move |conn, _, today| {
-                    patrak::dayplan::log(conn, today, ord, minutes)
-                });
-            }
             Action::PlanUse(id) => self.plan_change("use the plan", move |conn, cfg, today| {
                 patrak::dayplan::use_template(conn, cfg, today, id)
             }),
