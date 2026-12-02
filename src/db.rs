@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -291,6 +291,19 @@ pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     init(&conn)?;
     Ok(conn)
+}
+
+/// Runs `f`, which reads and then writes, as one change no other process can come between: all
+/// of it is saved, or nothing if it fails. Inside a transaction it just becomes part of it.
+pub fn atomically<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f();
+    }
+    // Immediate, to wait for other writers before reading rather than fail when writing.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let out = f()?;
+    tx.commit()?;
+    Ok(out)
 }
 
 fn init(conn: &Connection) -> Result<()> {

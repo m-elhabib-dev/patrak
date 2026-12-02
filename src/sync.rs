@@ -6,7 +6,7 @@ use crate::projects;
 use crate::review;
 use crate::sources::{mpv_events, watch_later, zathura};
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +27,9 @@ pub struct Report {
 }
 
 pub fn sync(conn: &mut Connection, cfg: &Config, paths: &Paths) -> Result<Report> {
-    let tx = conn.transaction()?;
+    // Immediate, so a sync in another process is waited for: one that started by reading would
+    // fail with "database is locked" once the other had written.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut report = Report::default();
 
     // Library: new files, renamed courses, probing changed files.

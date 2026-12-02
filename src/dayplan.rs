@@ -17,6 +17,7 @@
 //! of the day's goals.
 
 use crate::config::Config;
+use crate::db;
 use anyhow::{Result, bail};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
@@ -714,53 +715,57 @@ pub fn save_template(
     days: Weekdays,
     blocks: &[Block],
 ) -> Result<i64> {
-    let name = name.trim();
-    if name.is_empty() {
-        bail!("a plan needs a name");
-    }
-    if blocks.is_empty() {
-        bail!("a plan needs at least one block");
-    }
-    let start_text = on_the_half_hour(start).format("%H:%M").to_string();
-    let result = match id {
-        Some(id) => conn
-            .execute(
-                "UPDATE plan_templates SET name = ?2, start = ?3, days = ?4 WHERE id = ?1",
-                params![id, name, start_text, days.0],
-            )
-            .map(|_| id),
-        None => conn
-            .execute(
-                "INSERT INTO plan_templates (name, start, days) VALUES (?1, ?2, ?3)",
-                params![name, start_text, days.0],
-            )
-            .map(|_| conn.last_insert_rowid()),
-    };
-    let id = match result {
-        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::ConstraintViolation => {
-            bail!("you already have a plan called “{name}”")
+    db::atomically(conn, || {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a plan needs a name");
         }
-        r => r?,
-    };
-    conn.execute(
-        "DELETE FROM plan_template_blocks WHERE template_id = ?1",
-        [id],
-    )?;
-    for (ord, b) in blocks.iter().enumerate() {
-        let (kind, tk, tr, label, minutes) = block_params(b);
+        if blocks.is_empty() {
+            bail!("a plan needs at least one block");
+        }
+        let start_text = on_the_half_hour(start).format("%H:%M").to_string();
+        let result = match id {
+            Some(id) => conn
+                .execute(
+                    "UPDATE plan_templates SET name = ?2, start = ?3, days = ?4 WHERE id = ?1",
+                    params![id, name, start_text, days.0],
+                )
+                .map(|_| id),
+            None => conn
+                .execute(
+                    "INSERT INTO plan_templates (name, start, days) VALUES (?1, ?2, ?3)",
+                    params![name, start_text, days.0],
+                )
+                .map(|_| conn.last_insert_rowid()),
+        };
+        let id = match result {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == ErrorCode::ConstraintViolation =>
+            {
+                bail!("you already have a plan called “{name}”")
+            }
+            r => r?,
+        };
         conn.execute(
-            &format!(
-                "INSERT INTO plan_template_blocks (template_id, ord, {BLOCK_COLS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
-            ),
-            params![id, ord as i64, kind, tk, tr, label, minutes],
+            "DELETE FROM plan_template_blocks WHERE template_id = ?1",
+            [id],
         )?;
-    }
-    conn.execute(
-        "UPDATE plan_templates SET days = days & ~?2 WHERE id != ?1",
-        params![id, days.0],
-    )?;
-    Ok(id)
+        for (ord, b) in blocks.iter().enumerate() {
+            let (kind, tk, tr, label, minutes) = block_params(b);
+            conn.execute(
+                &format!(
+                    "INSERT INTO plan_template_blocks (template_id, ord, {BLOCK_COLS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![id, ord as i64, kind, tk, tr, label, minutes],
+            )?;
+        }
+        conn.execute(
+            "UPDATE plan_templates SET days = days & ~?2 WHERE id != ?1",
+            params![id, days.0],
+        )?;
+        Ok(id)
+    })
 }
 
 /// Deletes a template. Days made from it keep their blocks; its weekdays have no plan until
@@ -814,7 +819,9 @@ pub fn day_plan(conn: &Connection, date: NaiveDate) -> Result<Option<DayPlan>> {
     Ok(day_plans(conn)?.remove(&date))
 }
 
-/// Writes a day's plan, replacing what was there.
+/// Writes a day's plan, replacing what was there. Call it inside [`db::atomically`], together
+/// with reading the plan: otherwise another process can read the day half written, and write
+/// that back.
 fn write_day(conn: &Connection, plan: &DayPlan) -> Result<()> {
     let date = plan.date.to_string();
     conn.execute("DELETE FROM day_plans WHERE date = ?1", [&date])?;
@@ -862,26 +869,30 @@ fn from_template(t: &Template, date: NaiveDate, day_start: NaiveTime) -> DayPlan
 
 /// Gives `date` a plan from its weekday's template if it has none yet.
 pub fn ensure_day(conn: &Connection, cfg: &Config, date: NaiveDate) -> Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM day_plans WHERE date = ?1)",
-        [date.to_string()],
-        |r| r.get(0),
-    )?;
-    if exists {
-        return Ok(());
-    }
-    if let Some(t) = template_for(&templates(conn)?, date) {
-        write_day(conn, &from_template(t, date, cfg.day_start()))?;
-    }
-    Ok(())
+    db::atomically(conn, || {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM day_plans WHERE date = ?1)",
+            [date.to_string()],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        if let Some(t) = template_for(&templates(conn)?, date) {
+            write_day(conn, &from_template(t, date, cfg.day_start()))?;
+        }
+        Ok(())
+    })
 }
 
 /// Replaces `date`'s plan with a fresh copy of a template.
 pub fn use_template(conn: &Connection, cfg: &Config, date: NaiveDate, id: i64) -> Result<()> {
-    let Some(t) = template(conn, id)? else {
-        bail!("that plan no longer exists");
-    };
-    write_day(conn, &from_template(&t, date, cfg.day_start()))
+    db::atomically(conn, || {
+        let Some(t) = template(conn, id)? else {
+            bail!("that plan no longer exists");
+        };
+        write_day(conn, &from_template(&t, date, cfg.day_start()))
+    })
 }
 
 /// Drops `date`'s plan, so the day has no plan goal.
@@ -899,28 +910,30 @@ pub fn set_day_blocks(
     start: NaiveTime,
     blocks: &[Block],
 ) -> Result<()> {
-    if blocks.is_empty() {
-        return clear_day(conn, date);
-    }
-    let old = day_plan(conn, date)?;
-    let old_blocks = old.as_ref().map(|p| p.blocks.as_slice()).unwrap_or(&[]);
-    let plan = DayPlan {
-        date,
-        template: old.as_ref().and_then(|p| p.template),
-        start: at(date, on_the_half_hour(start), cfg.day_start()),
-        blocks: blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| match old_blocks.get(i) {
-                Some(d) if same_block(&d.block, b) => DayBlock {
-                    block: b.clone(),
-                    ..d.clone()
-                },
-                _ => DayBlock::new(b.clone()),
-            })
-            .collect(),
-    };
-    write_day(conn, &plan)
+    db::atomically(conn, || {
+        if blocks.is_empty() {
+            return clear_day(conn, date);
+        }
+        let old = day_plan(conn, date)?;
+        let old_blocks = old.as_ref().map(|p| p.blocks.as_slice()).unwrap_or(&[]);
+        let plan = DayPlan {
+            date,
+            template: old.as_ref().and_then(|p| p.template),
+            start: at(date, on_the_half_hour(start), cfg.day_start()),
+            blocks: blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| match old_blocks.get(i) {
+                    Some(d) if same_block(&d.block, b) => DayBlock {
+                        block: b.clone(),
+                        ..d.clone()
+                    },
+                    _ => DayBlock::new(b.clone()),
+                })
+                .collect(),
+        };
+        write_day(conn, &plan)
+    })
 }
 
 fn same_block(a: &Block, b: &Block) -> bool {
@@ -942,113 +955,120 @@ fn update_day(
 /// Ends every block left running past its time, at the end of its time, and saves the time it
 /// ran (see [`save_time_spent`]). Nothing else starts.
 pub fn end_overdue(conn: &Connection, now: i64) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT date FROM day_plan_blocks WHERE started_at IS NOT NULL AND ended_at IS NULL",
-    )?;
-    let dates: Vec<String> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for date in dates {
-        let Ok(date) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") else {
-            continue;
-        };
-        let mut ended = Vec::new();
-        update_day(conn, date, |plan| {
-            let slots = schedule(plan);
-            for (i, (b, slot)) in plan.blocks.iter_mut().zip(slots).enumerate() {
-                if let Some(start) = b.started_at
-                    && b.ended_at.is_none()
-                    && slot.end <= now
-                {
-                    b.ended_at = Some(slot.end.max(start));
-                    ended.push(i);
-                }
-            }
-            Ok(())
-        })?;
-        for i in ended {
-            save_time_spent(conn, date, i)?;
-        }
+    let overdue = |plan: &DayPlan| -> Vec<(usize, i64)> {
+        plan.blocks
+            .iter()
+            .zip(schedule(plan))
+            .enumerate()
+            .filter(|(_, (b, slot))| b.is_running() && slot.end <= now)
+            .map(|(i, (b, slot))| (i, b.started_at.map_or(slot.end, |s| slot.end.max(s))))
+            .collect()
+    };
+    // Every refresh comes here, so nothing is locked or written unless a block has to end.
+    if day_plans(conn)?.values().all(|p| overdue(p).is_empty()) {
+        return Ok(());
     }
-    Ok(())
+    db::atomically(conn, || {
+        // Read again: another process may have just ended them.
+        for (date, mut plan) in day_plans(conn)? {
+            let ended = overdue(&plan);
+            if ended.is_empty() {
+                continue;
+            }
+            for &(i, end) in &ended {
+                plan.blocks[i].ended_at = Some(end);
+            }
+            write_day(conn, &plan)?;
+            for (i, _) in ended {
+                save_time_spent(conn, date, i)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Starts the block at `ord` now, ending the one that was running and saving its time (see
 /// [`save_time_spent`]). Only the block whose time it is can start, and only once.
 pub fn start(conn: &Connection, date: NaiveDate, ord: usize, now: i64) -> Result<()> {
-    end_overdue(conn, now)?;
-    let mut ended = None;
-    update_day(conn, date, |plan| {
-        let Some(slot) = schedule(plan).get(ord).copied() else {
-            bail!("no such block");
-        };
-        if plan.blocks[ord].started_in(slot).is_some() {
-            bail!("this block already ran; it can't start again");
-        }
-        if now < slot.start {
-            bail!(
-                "this block’s time hasn’t come yet: it starts at {}",
-                clock(slot.start)
-            );
-        }
-        if slot.end <= now {
-            bail!("this block’s time is over, so it was skipped");
-        }
-        for (i, b) in plan.blocks.iter_mut().enumerate() {
-            if b.is_running() {
-                b.ended_at = Some(now);
-                ended = Some(i);
+    db::atomically(conn, || {
+        end_overdue(conn, now)?;
+        let mut ended = None;
+        update_day(conn, date, |plan| {
+            let Some(slot) = schedule(plan).get(ord).copied() else {
+                bail!("no such block");
+            };
+            if plan.blocks[ord].started_in(slot).is_some() {
+                bail!("this block already ran; it can't start again");
             }
+            if now < slot.start {
+                bail!(
+                    "this block’s time hasn’t come yet: it starts at {}",
+                    clock(slot.start)
+                );
+            }
+            if slot.end <= now {
+                bail!("this block’s time is over, so it was skipped");
+            }
+            for (i, b) in plan.blocks.iter_mut().enumerate() {
+                if b.is_running() {
+                    b.ended_at = Some(now);
+                    ended = Some(i);
+                }
+            }
+            let b = &mut plan.blocks[ord];
+            b.started_at = Some(now);
+            b.ended_at = None;
+            b.resumed_at = None;
+            Ok(())
+        })?;
+        match ended {
+            Some(i) => save_time_spent(conn, date, i),
+            None => Ok(()),
         }
-        let b = &mut plan.blocks[ord];
-        b.started_at = Some(now);
-        b.ended_at = None;
-        b.resumed_at = None;
-        Ok(())
-    })?;
-    match ended {
-        Some(i) => save_time_spent(conn, date, i),
-        None => Ok(()),
-    }
+    })
 }
 
 /// Starts the block whose time it is (see [`PlanDay::to_start`]); returns its place.
 pub fn start_next(conn: &Connection, cfg: &Config, date: NaiveDate, now: i64) -> Result<usize> {
-    end_overdue(conn, now)?;
-    let Some(plan) = day_plan(conn, date)? else {
-        bail!("today has no plan");
-    };
-    let day = PlanDay::new(&plan, &Logs::default(), cfg.day_start(), now);
-    let Some(ord) = day.to_start().map(|b| b.ord) else {
-        if day.running().is_some() {
-            bail!("the block whose time it is is already running");
-        }
-        match day.next_up() {
-            Some(n) => bail!(
-                "nothing to start now; the next block starts at {}",
-                clock(n.slot.start)
-            ),
-            None => bail!("no block left to start today"),
-        }
-    };
-    start(conn, date, ord, now)?;
-    Ok(ord)
+    db::atomically(conn, || {
+        end_overdue(conn, now)?;
+        let Some(plan) = day_plan(conn, date)? else {
+            bail!("today has no plan");
+        };
+        let day = PlanDay::new(&plan, &Logs::default(), cfg.day_start(), now);
+        let Some(ord) = day.to_start().map(|b| b.ord) else {
+            if day.running().is_some() {
+                bail!("the block whose time it is is already running");
+            }
+            match day.next_up() {
+                Some(n) => bail!(
+                    "nothing to start now; the next block starts at {}",
+                    clock(n.slot.start)
+                ),
+                None => bail!("no block left to start today"),
+            }
+        };
+        start(conn, date, ord, now)?;
+        Ok(ord)
+    })
 }
 
 /// Ends the running block now, without starting another, and saves its time (see
 /// [`save_time_spent`]).
 pub fn stop(conn: &Connection, date: NaiveDate, now: i64) -> Result<()> {
-    end_overdue(conn, now)?;
-    let mut ended = 0;
-    update_day(conn, date, |plan| {
-        let Some(i) = plan.blocks.iter().position(DayBlock::is_running) else {
-            bail!("no block is running");
-        };
-        plan.blocks[i].ended_at = Some(now);
-        ended = i;
-        Ok(())
-    })?;
-    save_time_spent(conn, date, ended)
+    db::atomically(conn, || {
+        end_overdue(conn, now)?;
+        let mut ended = 0;
+        update_day(conn, date, |plan| {
+            let Some(i) = plan.blocks.iter().position(DayBlock::is_running) else {
+                bail!("no block is running");
+            };
+            plan.blocks[i].ended_at = Some(now);
+            ended = i;
+            Ok(())
+        })?;
+        save_time_spent(conn, date, ended)
+    })
 }
 
 /// When a block logged by hand ends, logs the minutes it ran, as [`log`] does, so you don't have
@@ -1082,40 +1102,42 @@ fn save_time_spent(conn: &Connection, date: NaiveDate, ord: usize) -> Result<()>
 /// Logs `minutes` spent on the block at `ord` by hand. A habit block also adds the change to
 /// the habit: minutes for a minutes habit, one time for a count habit.
 pub fn log(conn: &Connection, date: NaiveDate, ord: usize, minutes: i64) -> Result<()> {
-    let Some(plan) = day_plan(conn, date)? else {
-        bail!("today has no plan");
-    };
-    let Some(b) = plan.blocks.get(ord) else {
-        bail!("no such block");
-    };
-    let minutes = minutes.max(0);
-    if let Target::Habit(id) = b.target()
-        && let Some(habit) = crate::habits::list(conn)?.into_iter().find(|h| h.id == *id)
-    {
-        let current: i64 = conn
-            .query_row(
-                "SELECT amount FROM habit_daily WHERE date = ?1 AND habit_id = ?2",
-                params![date.to_string(), id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let change = match habit.unit {
-            crate::habits::Unit::Minutes => minutes - b.logged,
-            crate::habits::Unit::Count => i64::from(minutes > 0) - i64::from(b.logged > 0),
+    db::atomically(conn, || {
+        let Some(plan) = day_plan(conn, date)? else {
+            bail!("today has no plan");
         };
-        crate::habits::set_amount(conn, *id, date, (current + change).max(0))?;
-    }
-    update_day(conn, date, |plan| {
-        let slot = schedule(plan)[ord];
-        let b = &mut plan.blocks[ord];
-        b.logged = minutes;
-        // Logging a block that was never started counts it as done in its own time.
-        if b.started_at.is_none() {
-            b.started_at = Some(slot.start);
-            b.ended_at = Some(slot.end);
+        let Some(b) = plan.blocks.get(ord) else {
+            bail!("no such block");
+        };
+        let minutes = minutes.max(0);
+        if let Target::Habit(id) = b.target()
+            && let Some(habit) = crate::habits::list(conn)?.into_iter().find(|h| h.id == *id)
+        {
+            let current: i64 = conn
+                .query_row(
+                    "SELECT amount FROM habit_daily WHERE date = ?1 AND habit_id = ?2",
+                    params![date.to_string(), id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let change = match habit.unit {
+                crate::habits::Unit::Minutes => minutes - b.logged,
+                crate::habits::Unit::Count => i64::from(minutes > 0) - i64::from(b.logged > 0),
+            };
+            crate::habits::set_amount(conn, *id, date, (current + change).max(0))?;
         }
-        Ok(())
+        update_day(conn, date, |plan| {
+            let slot = schedule(plan)[ord];
+            let b = &mut plan.blocks[ord];
+            b.logged = minutes;
+            // Logging a block that was never started counts it as done in its own time.
+            if b.started_at.is_none() {
+                b.started_at = Some(slot.start);
+                b.ended_at = Some(slot.end);
+            }
+            Ok(())
+        })
     })
 }
 
@@ -1562,5 +1584,46 @@ mod tests {
             p.blocks[0].started_at.is_some(),
             "a logged block counts as done"
         );
+    }
+
+    #[test]
+    fn processes_changing_a_day_at_once_never_lose_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patrak.db");
+        let cfg = Config::default();
+        let date = d("2026-12-01");
+        let conn = db::open(&path).unwrap();
+        let blocks = vec![Block::new(Kind::Study, Target::None, "", 60); 15];
+        let id = save_template(&conn, None, "Day", t("10:30"), Weekdays::ALL, &blocks).unwrap();
+        use_template(&conn, &cfg, date, id).unwrap();
+        std::thread::scope(|s| {
+            for ord in 0..3 {
+                let path = &path;
+                s.spawn(move || {
+                    let conn = db::open(path).unwrap();
+                    for minutes in 1..=30 {
+                        log(&conn, date, ord, minutes).unwrap();
+                    }
+                });
+            }
+        });
+        let p = day_plan(&conn, date).unwrap().unwrap();
+        assert_eq!(p.blocks.len(), 15);
+        let logged: Vec<i64> = p.blocks[..4].iter().map(|b| b.logged).collect();
+        assert_eq!(logged, [30, 30, 30, 0]);
+    }
+
+    #[test]
+    fn a_block_still_in_its_time_is_not_rewritten() {
+        let conn = db::open_in_memory().unwrap();
+        let date = d("2026-12-01");
+        let blocks = vec![Block::new(Kind::Study, Target::None, "", 60); 2];
+        let id = save_template(&conn, None, "Day", t("10:30"), Weekdays::ALL, &blocks).unwrap();
+        use_template(&conn, &Config::default(), date, id).unwrap();
+        let p = day_plan(&conn, date).unwrap().unwrap();
+        start(&conn, date, 0, ts(&p, "10:40")).unwrap();
+        let changes = conn.total_changes();
+        end_overdue(&conn, ts(&p, "11:00")).unwrap();
+        assert_eq!(conn.total_changes(), changes);
     }
 }
