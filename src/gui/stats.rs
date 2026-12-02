@@ -1,7 +1,7 @@
 use super::widgets::{label, page, progress, value_label};
 use adw::prelude::*;
 use chrono::{Datelike, Duration};
-use patrak::progress::{Day, Snapshot, fmt_duration};
+use patrak::progress::{Day, Snapshot, fmt_duration, week_start};
 use patrak::projects;
 
 const WEEKS: i64 = 26;
@@ -92,10 +92,8 @@ impl StatsPage {
         self.total.set_label(&fmt_duration(total.minutes * 60.0));
 
         clear_grid(&self.heat);
-        let start = snap.today
-            - Duration::days(snap.today.weekday().num_days_from_monday() as i64)
-            - Duration::weeks(WEEKS - 1);
-        for (row, name) in ["Mon", "", "Wed", "", "Fri", "", "Sun"]
+        let start = week_start(snap.today) - Duration::weeks(WEEKS - 1);
+        for (row, name) in ["Sat", "", "Mon", "", "Wed", "", "Fri"]
             .into_iter()
             .enumerate()
         {
@@ -108,17 +106,15 @@ impl StatsPage {
             );
         }
         for week in 0..WEEKS {
-            let monday = start + Duration::weeks(week);
-            let new_month = week == 0 || monday.month() != (monday - Duration::weeks(1)).month();
-            let room =
-                (week + 3 < WEEKS) && (monday + Duration::weeks(3)).month() == monday.month();
+            let first = start + Duration::weeks(week);
+            let new_month = week == 0 || first.month() != (first - Duration::weeks(1)).month();
+            let room = (week + 3 < WEEKS) && (first + Duration::weeks(3)).month() == first.month();
             if new_month && (week > 0 || room) {
-                let month =
-                    value_label(&monday.format("%b").to_string(), &["caption", "dim-label"]);
+                let month = value_label(&first.format("%b").to_string(), &["caption", "dim-label"]);
                 self.heat.attach(&month, week as i32 + 1, 0, 3, 1);
             }
             for day in 0..7 {
-                let date = monday + Duration::days(day);
+                let date = first + Duration::days(day);
                 let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 cell.add_css_class("heat");
                 if date <= snap.today {
@@ -165,11 +161,11 @@ impl StatsPage {
             .map(|w| w.1.minutes)
             .fold(snap.goals.minutes * 7.0, f64::max)
             .max(1.0);
-        for (i, (monday, week)) in weekly.iter().enumerate() {
+        for (i, (first, week)) in weekly.iter().enumerate() {
             let row = i as i32;
             self.weeks.attach(
                 &label(
-                    &monday.format("%b %-d").to_string(),
+                    &first.format("%b %-d").to_string(),
                     &["numeric", "dim-label"],
                 ),
                 0,

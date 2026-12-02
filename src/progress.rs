@@ -6,7 +6,7 @@ use crate::habits::{self, HabitStatus};
 use crate::projects::{self, Project, ProjectStatus};
 use crate::review;
 use anyhow::Result;
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use rusqlite::Connection;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -426,14 +426,13 @@ impl Snapshot {
         find_named(&self.projects, |p| &p.project.name, query)
     }
 
-    /// Totals per week for the last `weeks` weeks (Monday first), oldest first.
+    /// Totals per week for the last `weeks` weeks (Saturday first), oldest first.
     pub fn weekly(&self, weeks: usize) -> Vec<(NaiveDate, Day)> {
-        let this_monday =
-            self.today - Duration::days(self.today.weekday().num_days_from_monday() as i64);
+        let this_week = week_start(self.today);
         (0..weeks as i64)
             .rev()
             .map(|w| {
-                let start = this_monday - Duration::weeks(w);
+                let start = this_week - Duration::weeks(w);
                 let total = (0..7)
                     .map(|d| self.studied_on(start + Duration::days(d)))
                     .sum();
@@ -806,6 +805,11 @@ pub fn streak_text(streak: usize, best: usize) -> Option<String> {
         (s, best) if best > s => Some(format!("{s}-day streak, best {best}")),
         (s, _) => Some(format!("{s}-day streak")),
     }
+}
+
+/// The Saturday that starts `date`'s week.
+pub fn week_start(date: NaiveDate) -> NaiveDate {
+    date - Duration::days(date.weekday().days_since(Weekday::Sat) as i64)
 }
 
 /// "1h 05m", "12m" or "40s".

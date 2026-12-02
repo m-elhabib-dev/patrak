@@ -156,18 +156,18 @@ pub fn on_the_half_hour(time: NaiveTime) -> NaiveTime {
     NaiveTime::from_hms_opt(time.hour(), BLOCK_MINUTE, 0).unwrap_or(time)
 }
 
-/// The week, from Monday.
+/// The week, from Saturday, in the order days are listed in.
 pub const WEEK: [Weekday; 7] = [
+    Weekday::Sat,
+    Weekday::Sun,
     Weekday::Mon,
     Weekday::Tue,
     Weekday::Wed,
     Weekday::Thu,
     Weekday::Fri,
-    Weekday::Sat,
-    Weekday::Sun,
 ];
 
-/// Some days of the week, as bits from Monday (1) to Sunday (64).
+/// Some days of the week, as bits from Monday (1) to Sunday (64), listed from Saturday.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Weekdays(pub u8);
 
@@ -194,7 +194,7 @@ impl Weekdays {
         self.0 & Self::ALL.0 == 0
     }
 
-    /// "every day", "Mon–Thu, Sun" or "Fri, Sat".
+    /// "every day", "Sun–Thu" or "Sat, Fri".
     pub fn text(self) -> String {
         if self.0 & Self::ALL.0 == Self::ALL.0 {
             return "every day".to_owned();
@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list.iter().find(|t| t.id == b).unwrap().days.text(), "Tue");
         let normal = list.iter().find(|t| t.id == a).unwrap();
-        assert_eq!(normal.days.text(), "Mon, Wed–Sun", "Tuesday moved to Recording");
+        assert_eq!(normal.days.text(), "Sat–Mon, Wed–Fri", "Tuesday moved to Recording");
         assert_eq!(normal.start, t("10:30"));
         assert_eq!(normal.blocks[1].minutes, 120, "rounded to whole hours");
 
@@ -1366,8 +1366,9 @@ mod tests {
     fn weekdays_read_as_runs() {
         assert_eq!(Weekdays::ALL.text(), "every day");
         assert_eq!(Weekdays(0).text(), "no days");
-        assert_eq!(Weekdays(0b0110000).text(), "Fri, Sat");
-        assert_eq!(Weekdays(0b1001111).text(), "Mon–Thu, Sun");
+        assert_eq!(Weekdays(0b0110000).text(), "Sat, Fri");
+        assert_eq!(Weekdays(0b1001111).text(), "Sun–Thu");
+        assert_eq!(Weekdays(0b1100011).text(), "Sat–Tue");
         let mut w = Weekdays(0);
         w.set(Weekday::Sat, true);
         w.set(Weekday::Sun, true);

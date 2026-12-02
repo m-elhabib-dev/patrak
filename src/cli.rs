@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Duration, NaiveDate};
 use patrak::Session;
 use patrak::db::{self, Item, Kind};
 use patrak::habits::{self, Habit, HabitStatus};
-use patrak::progress::{Course, Day, Snapshot, fmt_clock, fmt_duration, item_status};
+use patrak::progress::{Course, Day, Snapshot, fmt_clock, fmt_duration, item_status, week_start};
 use patrak::projects::{self, ProjectStatus};
 use patrak::review::{self, Card, Grade};
 use patrak::{config::Config, download, launch, setup, sync::set_done};
@@ -545,11 +545,9 @@ pub fn mark(query: String, done: bool) -> Result<()> {
 pub fn stats() -> Result<()> {
     let (_, snap) = session()?;
     const WEEKS: i64 = 26;
-    let start = snap.today
-        - Duration::days(snap.today.weekday().num_days_from_monday() as i64)
-        - Duration::weeks(WEEKS - 1);
+    let start = week_start(snap.today) - Duration::weeks(WEEKS - 1);
     println!("{}", bold("Last 26 weeks"));
-    for (row, name) in ["Mon", "", "Wed", "", "Fri", "", "Sun"].iter().enumerate() {
+    for (row, name) in ["Sat", "", "Mon", "", "Wed", "", "Fri"].iter().enumerate() {
         let mut line = format!("  {name:<4}");
         for week in 0..WEEKS {
             let day = start + Duration::weeks(week) + Duration::days(row as i64);
@@ -580,7 +578,7 @@ pub fn stats() -> Result<()> {
         .map(|w| w.1.minutes)
         .fold(snap.goals.minutes * 7.0, f64::max)
         .max(1.0);
-    for (monday, week) in weeks {
+    for (first, week) in weeks {
         let pages = if week.pages > 0 {
             dim(&format!("  {} pages", week.pages))
         } else {
@@ -593,7 +591,7 @@ pub fn stats() -> Result<()> {
         };
         println!(
             "  {}  {} {:>5.0} min{pages}{commits}",
-            monday.format("%b %d"),
+            first.format("%b %d"),
             bar(week.minutes / max, 30),
             week.minutes
         );
