@@ -508,18 +508,25 @@ impl BlockStatus {
         (self.done / length).clamp(0.0, 1.0)
     }
 
-    /// 0 to 1: how close it is to being followed, full exactly when it is (for a block that
-    /// counts).
+    /// 0 to 1: how much of its whole time in the timetable was spent on it, however late it was
+    /// started. Being followed is measured from when it started (see [`Self::length`]), so a
+    /// block can be followed long before this is full.
     pub fn progress(&self) -> f64 {
-        if self.followed() {
-            return 1.0;
+        let planned = self.slot.minutes();
+        if planned <= 0.0 {
+            return 0.0;
         }
-        (self.share() / FOLLOWED_SHARE).min(1.0)
+        (self.done / planned).clamp(0.0, 1.0)
     }
 
-    /// Whole minutes that must be spent on it for it to count as followed.
-    pub fn needed_minutes(&self) -> i64 {
-        (self.length() * FOLLOWED_SHARE - 1e-9).ceil().max(0.0) as i64
+    /// Whether all of its time in the timetable was spent on it (to the minute).
+    pub fn complete(&self) -> bool {
+        self.counts() && self.done >= self.slot.minutes() - 0.5
+    }
+
+    /// Whole minutes of its time in the timetable.
+    pub fn planned_minutes(&self) -> i64 {
+        self.slot.minutes().round() as i64
     }
 
     pub fn followed(&self) -> bool {
@@ -1643,23 +1650,28 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_fills_live_and_is_full_when_followed() {
+    fn the_bar_fills_live_over_the_whole_block() {
         let mut p = plan();
         let at_time = |p: &DayPlan, time| {
             PlanDay::new(p, &Logs::default(), four(), ts(p, time)).blocks[3].clone()
         };
-        // A habit block, 13:30–14:30, started 10 minutes late: 50 minutes, 38 needed.
+        // A habit block, 13:30–14:30, started 10 minutes late: followed after 38 of its 50
+        // minutes, but the bar measures all 60.
         p.blocks[3].started_at = Some(ts(&p, "13:40"));
         let b = at_time(&p, "14:00");
         assert_eq!(
-            (b.done, b.needed_minutes(), b.followed()),
-            (20.0, 38, false)
+            (b.done, b.planned_minutes(), b.followed()),
+            (20.0, 60, false)
         );
-        assert!((b.progress() - 20.0 / 37.5).abs() < 1e-9);
+        assert!((b.progress() - 20.0 / 60.0).abs() < 1e-9);
         let b = at_time(&p, "14:17");
-        assert!(!b.followed() && b.progress() < 1.0);
+        assert!(!b.followed());
         let b = at_time(&p, "14:18");
-        assert!(b.followed() && b.progress() == 1.0);
+        assert!(b.followed() && !b.complete());
+        assert!((b.progress() - 38.0 / 60.0).abs() < 1e-9);
+        let b = at_time(&p, "14:30");
+        assert!(b.followed() && !b.complete());
+        assert!((b.progress() - 50.0 / 60.0).abs() < 1e-9);
         // Once ended, what was saved counts.
         p.blocks[3].ended_at = Some(ts(&p, "14:18"));
         p.blocks[3].logged = 38;

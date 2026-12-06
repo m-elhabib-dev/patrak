@@ -188,9 +188,9 @@ fn print_plan(snap: &Snapshot, now: i64) {
     }
 }
 
-/// "started 13:44 · 16 min · 30m left · 10 of 35 min on tokio", "12:42–13:30 · 48 min", "skipped",
+/// "started 13:44 · 16 min · 30m left · 10 of 60 min on tokio", "12:42–13:30 · 48 min · 48 of 60 min logged", "skipped",
 /// "start now · 14m late". The last part is what the block's bar shows: the minutes that count,
-/// out of those needed to follow it until it's followed.
+/// out of its whole time in the timetable.
 pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
     let mut parts = Vec::new();
     match b.state {
@@ -224,8 +224,8 @@ pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
     parts.join(" · ")
 }
 
-/// "10 of 35 min on tokio", or "48 min on tokio" once followed. Nothing for a followed block
-/// logged by hand whose minutes are just those it ran.
+/// "10 of 120 min on tokio": the minutes that count, out of the block's whole time in the
+/// timetable, as its bar shows.
 fn counted_text(snap: &Snapshot, b: &BlockStatus) -> Option<String> {
     let target = b.day.target();
     let on = match target {
@@ -235,16 +235,12 @@ fn counted_text(snap: &Snapshot, b: &BlockStatus) -> Option<String> {
             .target_name(target)
             .map_or("on it".to_owned(), |name| format!("on {name}")),
     };
-    if !b.followed() {
-        // Rounded down, so it never reads as enough before it is.
-        return Some(format!(
-            "{:.0} of {} min {on}",
-            b.done.floor(),
-            b.needed_minutes()
-        ));
-    }
-    let done = b.done.round() as i64;
-    (!target.is_logged() || done != b.ran_minutes()).then(|| format!("{done} min {on}"))
+    // Rounded down, so it never reads as all of it before it is.
+    Some(format!(
+        "{:.0} of {} min {on}",
+        b.done.floor(),
+        b.planned_minutes()
+    ))
 }
 
 /// "24m" or "1h05".

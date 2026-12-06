@@ -155,9 +155,10 @@ editing.
   - a habit or nothing: the time it ran, saved by itself when it ends (`patrak plan done`
     changes it). A habit block also adds the minutes to the habit.
   A block that was never started isn't followed.
-- **Bars.** A study or work block's bar fills as that time is spent on it, and is full and green
-  once the block is followed. The text next to it says how far it is, such as "10 of 35 min on
-  tokio". A skipped block's bar is empty, and free time has none.
+- **Bars.** A study or work block's bar shows how much of its whole time in the timetable was
+  spent on it, and is green only when all of it was. A block started late can be followed with its
+  bar part full. The text next to it says the same, such as "36 of 120 min logged". A skipped
+  block's bar is empty, and free time has none.
 - **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
   never counts. On a holiday the plan isn't a goal.
 
