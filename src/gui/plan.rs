@@ -1,15 +1,15 @@
 //! Today's plan as part of the Today page: the header buttons (start the block whose time it is
-//! or stop the running one, change today's blocks, pick or edit a plan) and the "Blocks" section,
-//! today's timetable with what was done in each. Nothing starts by itself.
+//! or stop the running one, change today's blocks, use another weekday's plan today) and the
+//! "Blocks" section, today's timetable with what was done in each. Nothing starts by itself. The
+//! week is planned on the Plan page.
 
-use super::widgets::{
-    done_mark, icon_button, label, pill_button, progress, row, section_with, value_label,
-};
+use super::widgets::{done_mark, label, pill_button, progress, row, section_with, value_label};
 use super::{Act, Action};
 use crate::plan_cli::block_detail;
 use adw::prelude::*;
+use chrono::Datelike;
 use patrak::config;
-use patrak::dayplan::{BlockStatus, Kind, State, Target, clock};
+use patrak::dayplan::{BlockStatus, Kind, State, Target, clock, full_day_name};
 use patrak::progress::Snapshot;
 
 const RULES: &str = "Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. A study or work block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one, counted from when it started. Its bar shows how much of its whole time went to it.";
@@ -21,8 +21,9 @@ pub struct PlanSection {
     pub section: gtk::Box,
     /// "4 of 6 blocks followed, 5 needed", next to the heading.
     tally: gtk::Label,
-    templates: gtk::ListBox,
-    /// Holds the templates list; closed when one is picked.
+    /// Each weekday's plan, to use today.
+    plans: gtk::ListBox,
+    /// Holds the plans list; closed when one is picked.
     popover: gtk::Popover,
     menu: gtk::MenuButton,
     /// Starts the block whose time it is.
@@ -68,33 +69,33 @@ impl PlanSection {
         let a = act.clone();
         edit.connect_clicked(move |_| a(Action::EditTodayPlan));
 
-        let templates = gtk::ListBox::builder()
+        let plans = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .build();
-        templates.add_css_class("boxed-list");
-        let new_template = gtk::Button::builder()
+        plans.add_css_class("boxed-list");
+        let plan_week = gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
-                    .icon_name("list-add-symbolic")
-                    .label("New Plan")
+                    .icon_name("x-office-calendar-symbolic")
+                    .label("Plan the Week")
                     .build(),
             )
             .build();
-        new_template.add_css_class("flat");
+        plan_week.add_css_class("flat");
         let popover_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        popover_box.set_width_request(320);
-        popover_box.append(&label("Plans", &["heading"]));
-        popover_box.append(&templates);
-        popover_box.append(&new_template);
+        popover_box.set_width_request(340);
+        popover_box.append(&label("Use a day’s plan today", &["heading"]));
+        popover_box.append(&plans);
+        popover_box.append(&plan_week);
         let popover = gtk::Popover::builder().child(&popover_box).build();
         let (a, p) = (act.clone(), popover.clone());
-        new_template.connect_clicked(move |_| {
+        plan_week.connect_clicked(move |_| {
             p.popdown();
-            a(Action::EditTemplate(None));
+            a(Action::ShowPlan(None));
         });
         let menu = gtk::MenuButton::builder()
             .icon_name("view-list-symbolic")
-            .tooltip_text("Plans: use one for today, or change them")
+            .tooltip_text("Use another day’s plan today, or plan the week")
             .valign(gtk::Align::Center)
             .popover(&popover)
             .build();
@@ -125,7 +126,7 @@ impl PlanSection {
             controls,
             section,
             tally,
-            templates,
+            plans,
             popover,
             menu,
             start,
@@ -138,7 +139,7 @@ impl PlanSection {
     }
 
     pub fn update(&self, snap: &Snapshot) {
-        self.update_templates(snap);
+        self.update_plans(snap);
         self.list.remove_all();
         let Some(day) = &snap.day_plan else {
             self.tally.set_label("");
@@ -186,15 +187,16 @@ impl PlanSection {
         }
     }
 
-    /// "No plan for today", with a button to pick one, or to make the first.
+    /// "No plan for today", with a button to pick another day's, or to plan the week.
     fn no_plan_row(&self, snap: &Snapshot) -> adw::ActionRow {
         // Not a dimmed placeholder: that would grey out its button too.
         let r = row("No plan for today", "");
-        if snap.templates.is_empty() {
-            r.set_subtitle("Split your day into blocks of study, work and free time; the plan becomes one of your daily goals.");
+        if snap.week.is_empty() {
+            r.set_subtitle("Split each weekday into blocks of study, work and free time; the plan becomes one of your daily goals.");
             r.set_subtitle_lines(2);
-            r.add_suffix(&pill_button("Create a Plan", &self.act, || {
-                Action::EditTemplate(None)
+            let day = snap.today.weekday();
+            r.add_suffix(&pill_button("Plan Your Week", &self.act, move || {
+                Action::ShowPlan(Some(day))
             }));
         } else {
             let b = gtk::Button::builder()
@@ -208,49 +210,33 @@ impl PlanSection {
         r
     }
 
-    fn update_templates(&self, snap: &Snapshot) {
-        let list = &self.templates;
+    /// Each weekday with a plan, today's first, to use today.
+    fn update_plans(&self, snap: &Snapshot) {
+        let list = &self.plans;
         list.remove_all();
-        let today_template = snap.day_plan.as_ref().and_then(|d| d.template);
-        for t in &snap.templates {
-            let hours: i64 = t.blocks.iter().map(|b| b.hours()).sum();
-            let mut subtitle = format!(
-                "from {}  ·  {} blocks  ·  {hours}h",
-                t.start.format("%H:%M"),
-                t.blocks.len()
-            );
-            if !t.days.is_empty() {
-                subtitle.push_str(&format!("  ·  {}", t.days.text()));
-            }
-            let r = row(&t.name, &subtitle);
-            let id = t.id;
-            let edit = icon_button(
-                "document-edit-symbolic",
-                "Edit this plan",
-                &self.act,
-                move || Action::EditTemplate(Some(id)),
-            );
-            let p = self.popover.clone();
-            edit.connect_clicked(move |_| p.popdown());
-            r.add_suffix(&edit);
-            if today_template == Some(id) {
-                r.add_prefix(&done_mark(true));
+        let today = snap.today.weekday();
+        let mut week: Vec<_> = snap.week.iter().collect();
+        week.sort_by_key(|p| p.day != today);
+        for plan in week {
+            let title = if plan.day == today {
+                format!("{} (today)", full_day_name(plan.day))
             } else {
-                let b = gtk::Button::builder()
-                    .label("Use Today")
-                    .valign(gtk::Align::Center)
-                    .build();
-                let (a, p) = (self.act.clone(), self.popover.clone());
-                b.connect_clicked(move |_| {
-                    p.popdown();
-                    a(Action::PlanUse(id));
-                });
-                r.add_suffix(&b);
-                r.add_prefix(&done_mark(false));
-            }
+                full_day_name(plan.day).to_owned()
+            };
+            let r = row(&title, &plan.summary());
+            let b = gtk::Button::builder()
+                .label("Use Today")
+                .valign(gtk::Align::Center)
+                .build();
+            let (a, p, day) = (self.act.clone(), self.popover.clone(), plan.day);
+            b.connect_clicked(move |_| {
+                p.popdown();
+                a(Action::PlanUseDay(day));
+            });
+            r.add_suffix(&b);
             list.append(&r);
         }
-        list.set_visible(!snap.templates.is_empty());
+        list.set_visible(!snap.week.is_empty());
     }
 }
 

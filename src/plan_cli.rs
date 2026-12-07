@@ -3,6 +3,7 @@
 
 use crate::cli::{bar, bold, dim, green, session};
 use anyhow::{Context, Result, bail};
+use chrono::Weekday;
 use patrak::Session;
 use patrak::config::{self, Config};
 use patrak::dayplan::{self, BlockStatus, Kind, PlanDay, State, Target, clock};
@@ -28,10 +29,10 @@ pub enum PlanCmd {
     /// Log minutes done on the running block, for habits and blocks without a course, book or
     /// project (its whole time by default)
     Done { minutes: Option<i64> },
-    /// Use a plan template for today, replacing today's plan
-    Use { name: String },
-    /// List the plan templates
-    Templates,
+    /// Use a weekday's plan for today, replacing today's plan (sat, sunday, ...)
+    Use { day: String },
+    /// List each weekday's plan
+    Week,
 }
 
 pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
@@ -60,53 +61,20 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
             let minutes = minutes.unwrap_or(running.length().round() as i64);
             dayplan::log(conn, today, running.ord, minutes)?;
         }
-        Some(PlanCmd::Use { name }) => {
-            let found: Vec<_> = snap
-                .templates
-                .iter()
-                .filter(|t| t.name.to_lowercase().contains(&name.to_lowercase()))
-                .collect();
-            let t = match found.as_slice() {
-                [one] => one,
-                [] => bail!("no plan template matches “{name}”"),
-                many => match many
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(name.trim()))
-                {
-                    Some(t) => t,
-                    None => bail!(
-                        "“{name}” matches {}",
-                        many.iter()
-                            .map(|t| t.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                },
-            };
-            dayplan::use_template(conn, cfg, today, t.id)?;
+        Some(PlanCmd::Use { day }) => {
+            let day: Weekday = day
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("“{day}” isn't a weekday, such as sun or sunday"))?;
+            dayplan::use_weekday(conn, cfg, today, day)?;
         }
-        Some(PlanCmd::Templates) => {
-            if snap.templates.is_empty() {
-                println!(
-                    "No plan templates yet. Make one on the Plan page: patrak gui --page plan"
-                );
-            }
-            for t in &snap.templates {
-                let hours: i64 = t.blocks.iter().map(|b| b.hours()).sum();
-                println!(
-                    "  {}  {}",
-                    bold(&t.name),
-                    dim(&format!(
-                        "from {}, {} blocks, {hours}h{}",
-                        t.start.format("%H:%M"),
-                        t.blocks.len(),
-                        if t.days.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", {}", t.days.text())
-                        }
-                    ))
-                );
+        Some(PlanCmd::Week) => {
+            for day in dayplan::WEEK {
+                let name = format!("{:<9}", dayplan::full_day_name(day));
+                match snap.week.iter().find(|p| p.day == day) {
+                    Some(p) => println!("  {}  {}", bold(&name), dim(&p.summary())),
+                    None => println!("  {}  {}", bold(&name), dim("no plan")),
+                }
             }
             return Ok(());
         }
@@ -142,23 +110,18 @@ fn find_block(snap: &Snapshot, day: &PlanDay, query: &str) -> Result<usize> {
 fn print_plan(snap: &Snapshot, now: i64) {
     let Some(day) = &snap.day_plan else {
         println!(
-            "No plan for today. Make a template on the Plan page (patrak gui --page plan), or use one: patrak plan use <name>"
+            "No plan for today. Plan your week on the Plan page (patrak gui --page plan), or use another day's plan: patrak plan use <weekday>"
         );
         return;
     };
-    let name = day
-        .template
-        .and_then(|id| snap.templates.iter().find(|t| t.id == id))
-        .map_or("Today’s plan".to_owned(), |t| t.name.clone());
     let goal = if day.has_goal() {
         format!("{}  {}", bar(day.share(), 10), day.progress_text())
     } else {
         String::new()
     };
     println!(
-        "{}  {}  {goal}",
-        bold(&snap.today.format("%a %d %b").to_string()),
-        bold(&name)
+        "{}  {goal}",
+        bold(&snap.today.format("%a %d %b").to_string())
     );
     for b in &day.blocks {
         let mark = match b.state {

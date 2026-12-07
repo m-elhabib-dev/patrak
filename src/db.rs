@@ -278,6 +278,34 @@ UPDATE plan_templates SET days = 127 WHERE is_default;
 ALTER TABLE day_plan_blocks ADD COLUMN resumed_at INTEGER;
 ";
 
+/// Version 12: each weekday has its own plan, repeated every week, copied from the template each
+/// weekday used. The templates stay as they were, unused.
+const SCHEMA_V12: &str = "
+CREATE TABLE week_plans (
+    weekday INTEGER PRIMARY KEY,
+    start   TEXT    NOT NULL
+);
+CREATE TABLE week_plan_blocks (
+    weekday     INTEGER NOT NULL REFERENCES week_plans(weekday) ON DELETE CASCADE,
+    ord         INTEGER NOT NULL,
+    kind        TEXT    NOT NULL,
+    target_kind TEXT    NOT NULL,
+    target_ref  TEXT    NOT NULL DEFAULT '',
+    label       TEXT    NOT NULL DEFAULT '',
+    minutes     INTEGER NOT NULL,
+    PRIMARY KEY (weekday, ord)
+);
+CREATE TEMP TABLE weekday_template AS
+    WITH RECURSIVE w(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM w WHERE d < 6)
+    SELECT d, (SELECT MIN(id) FROM plan_templates WHERE days & (1 << d)) AS template_id FROM w;
+INSERT INTO week_plans (weekday, start)
+    SELECT w.d, t.start FROM weekday_template w JOIN plan_templates t ON t.id = w.template_id;
+INSERT INTO week_plan_blocks (weekday, ord, kind, target_kind, target_ref, label, minutes)
+    SELECT w.d, b.ord, b.kind, b.target_kind, b.target_ref, b.label, b.minutes
+    FROM weekday_template w JOIN plan_template_blocks b ON b.template_id = w.template_id;
+DROP TABLE weekday_template;
+";
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -358,6 +386,11 @@ fn init(conn: &Connection) -> Result<()> {
     if version < 10 {
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"
+        ))?;
+    }
+    if version < 12 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V12} PRAGMA user_version = 12; COMMIT;"
         ))?;
     }
     Ok(())
@@ -510,7 +543,7 @@ pub fn relink_moved(conn: &Connection, scanned: &[Scanned]) -> Result<Vec<Moved>
                 "UPDATE OR IGNORE course_plans SET course_key = ?2 WHERE course_key = ?1",
                 params![old.course_key, s.course_key],
             )?;
-            for table in ["plan_template_blocks", "day_plan_blocks"] {
+            for table in ["week_plan_blocks", "day_plan_blocks"] {
                 conn.execute(
                     &format!(
                         "UPDATE {table} SET target_ref = ?2
@@ -952,5 +985,60 @@ mod tests {
         assert!(gone(1).is_some_and(|g| g.starts_with("2026-01-0")));
         assert_eq!(gone(2).as_deref(), Some("2026-02-03"));
         assert_eq!(gone(3), None);
+    }
+
+    #[test]
+    fn upgrading_to_v12_gives_each_weekday_its_templates_plan() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (schema, v) in [
+            (SCHEMA, 1),
+            (SCHEMA_V2, 2),
+            (SCHEMA_V3, 3),
+            (SCHEMA_V4, 4),
+            (SCHEMA_V5, 5),
+            (SCHEMA_V6, 6),
+            (SCHEMA_V7, 7),
+            (SCHEMA_V8, 8),
+            (SCHEMA_V9, 9),
+            (SCHEMA_V10, 10),
+        ] {
+            conn.execute_batch(schema).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+        // Normal on Mon, Tue, Thu, Fri and Sat; Recording on Wed and Sun; nothing unused.
+        conn.execute_batch(
+            "INSERT INTO plan_templates (id, name, start, days) VALUES
+                 (1, 'Normal', '10:30', 59), (2, 'Recording', '09:30', 68), (3, 'Spare', '08:30', 0);
+             INSERT INTO plan_template_blocks (template_id, ord, kind, target_kind, label, minutes)
+             VALUES (1, 0, 'study', 'auto', '', 60), (1, 1, 'free', 'none', 'Rest', 60),
+                    (2, 0, 'work', 'none', 'Record', 120), (3, 0, 'free', 'none', '', 60);",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let week = crate::dayplan::week(&conn).unwrap();
+        let days: Vec<(String, usize, String)> = week
+            .iter()
+            .map(|p| {
+                (
+                    crate::dayplan::day_name(p.day).to_owned(),
+                    p.blocks.len(),
+                    p.start.format("%H:%M").to_string(),
+                )
+            })
+            .collect();
+        let day = |name: &str, blocks, start: &str| (name.to_owned(), blocks, start.to_owned());
+        assert_eq!(
+            days,
+            [
+                day("Sat", 2, "10:30"),
+                day("Sun", 1, "09:30"),
+                day("Mon", 2, "10:30"),
+                day("Tue", 2, "10:30"),
+                day("Wed", 1, "09:30"),
+                day("Thu", 2, "10:30"),
+                day("Fri", 2, "10:30"),
+            ]
+        );
+        assert_eq!(week[0].blocks[1].label, "Rest");
     }
 }

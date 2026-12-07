@@ -12,10 +12,11 @@ mod projects;
 mod review_dialog;
 mod stats;
 mod today;
+mod week;
 mod widgets;
 
 use adw::prelude::*;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate, NaiveTime, Weekday};
 use gtk::{gio, glib};
 use patrak::config::{self, Config, Paths};
 use patrak::progress::Snapshot;
@@ -90,11 +91,23 @@ pub enum Action {
     PlanStartNext,
     /// Stop the running block.
     PlanStop,
-    /// Use a template for today.
-    PlanUse(i64),
-    /// Edit a plan template; `None` makes a new one.
-    EditTemplate(Option<i64>),
+    /// Use a weekday's plan for today.
+    PlanUseDay(Weekday),
+    /// Change today's blocks only.
     EditTodayPlan,
+    /// Set a weekday's plan for every week; no blocks leave it without one.
+    SaveWeekDay {
+        day: Weekday,
+        start: NaiveTime,
+        blocks: Vec<patrak::dayplan::Block>,
+    },
+    /// Give other weekdays the same plan.
+    CopyWeekDay {
+        from: Weekday,
+        to: Vec<Weekday>,
+    },
+    /// Open the Plan page, at a weekday if given.
+    ShowPlan(Option<Weekday>),
 }
 
 pub type Act = Rc<dyn Fn(Action)>;
@@ -112,6 +125,7 @@ const CSS: &str = "
 levelbar.goal block { min-height: 14px; border-radius: 7px; }
 row.plan-current { background-color: alpha(@accent_bg_color, 0.18); }
 row.plan-due { box-shadow: inset 3px 0 @warning_color; }
+button.week-day.today > label { font-weight: 900; text-decoration-line: underline; }
 ";
 
 /// Loaded above the user's own gtk.css, whose `button:checked` would otherwise paint the
@@ -124,7 +138,8 @@ button.holiday:checked:hover { background-color: shade(@purple_3, 1.1); }
 viewswitcher button.toggle > stack > box.wide { padding-left: 6px; padding-right: 6px; border-spacing: 4px; }
 ";
 
-/// Opens the window, showing `page` (today, courses, books, projects, habits, history or downloads)
+/// Opens the window, showing `page` (today, plan, courses, books, projects, habits, history or
+/// downloads)
 /// if given.
 pub fn run(page: Option<String>) {
     let app = adw::Application::builder()
@@ -160,6 +175,7 @@ struct App {
     toasts: adw::ToastOverlay,
     banner: adw::Banner,
     today: today::TodayPage,
+    week: week::WeekPage,
     courses: courses::CoursesPage,
     books: books::BooksPage,
     projects: projects::ProjectsPage,
@@ -195,6 +211,7 @@ impl App {
             });
 
             let today = today::TodayPage::new(act.clone());
+            let week = week::WeekPage::new(act.clone());
             let courses = courses::CoursesPage::new(act.clone());
             let books = books::BooksPage::new(act.clone());
             let projects = projects::ProjectsPage::new(act.clone());
@@ -204,6 +221,12 @@ impl App {
 
             let stack = adw::ViewStack::new();
             stack.add_titled_with_icon(&today.root, Some("today"), "Today", "starred-symbolic");
+            stack.add_titled_with_icon(
+                &week.root,
+                Some("plan"),
+                "Plan",
+                "x-office-calendar-symbolic",
+            );
             stack.add_titled_with_icon(
                 &courses.root,
                 Some("courses"),
@@ -327,6 +350,7 @@ impl App {
                 toasts,
                 banner,
                 today,
+                week,
                 courses,
                 books,
                 projects,
@@ -348,12 +372,8 @@ impl App {
         });
 
         if let Some(page) = page {
-            // The plan is part of Today now, and Stats is History.
-            let page = match page {
-                "plan" => "today",
-                "stats" => "history",
-                page => page,
-            };
+            // Stats is History now.
+            let page = if page == "stats" { "history" } else { page };
             app.stack.set_visible_child_name(page);
         }
         app.install_actions(gtk_app);
@@ -382,6 +402,7 @@ impl App {
             let Some(app) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            app.week.flush();
             let running = app.downloads.running();
             if running == 0 || app.quitting.get() {
                 return glib::Propagation::Proceed;
@@ -563,18 +584,37 @@ impl App {
             Action::PlanStop => self.plan_change("stop the block", |conn, _, today| {
                 patrak::dayplan::stop(conn, today, config::now())
             }),
-            Action::PlanUse(id) => self.plan_change("use the plan", move |conn, cfg, today| {
-                patrak::dayplan::use_template(conn, cfg, today, id)
-            }),
-            Action::EditTemplate(id) => {
-                let template =
-                    id.and_then(|id| snap.templates.iter().find(|t| t.id == id).cloned());
-                if id.is_some() && template.is_none() {
-                    return;
-                }
-                plan_dialog::show(self, plan_dialog::Editing::Template(template));
+            Action::PlanUseDay(day) => {
+                self.plan_change("use the plan", move |conn, cfg, today| {
+                    patrak::dayplan::use_weekday(conn, cfg, today, day)
+                });
             }
-            Action::EditTodayPlan => plan_dialog::show(self, plan_dialog::Editing::Today),
+            Action::EditTodayPlan => plan_dialog::edit_today(self),
+            Action::SaveWeekDay { day, start, blocks } => {
+                self.plan_change("save the plan", move |conn, cfg, today| {
+                    patrak::dayplan::save_week_day(conn, day, start, &blocks)?;
+                    // Today gets its weekday's plan when it has none yet.
+                    if today.weekday() == day {
+                        patrak::dayplan::ensure_day(conn, cfg, today)?;
+                    }
+                    Ok(())
+                });
+            }
+            Action::CopyWeekDay { from, to } => {
+                self.plan_change("copy the plan", move |conn, cfg, today| {
+                    patrak::dayplan::copy_week_day(conn, from, &to)?;
+                    if to.contains(&today.weekday()) {
+                        patrak::dayplan::ensure_day(conn, cfg, today)?;
+                    }
+                    Ok(())
+                });
+            }
+            Action::ShowPlan(day) => {
+                if let Some(day) = day {
+                    self.week.show_day(day);
+                }
+                self.stack.set_visible_child_name("plan");
+            }
             Action::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(
                     Some(&self.window),
@@ -683,6 +723,7 @@ impl App {
         }
         let snap = Rc::new(snap);
         self.today.update(&snap);
+        self.week.update(&snap);
         self.courses.update(&snap);
         self.books.update(&snap);
         self.projects.update(&snap);
