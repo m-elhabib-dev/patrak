@@ -86,8 +86,6 @@ pub enum Action {
     StopAllDownloads,
     ResumeAllDownloads,
     OpenUrl(String),
-    /// Start a block of today's plan now, ending the running one.
-    PlanStart(usize),
     /// Start the block whose time it is.
     PlanStartNext,
     /// Stop the running block.
@@ -162,7 +160,6 @@ struct App {
     toasts: adw::ToastOverlay,
     banner: adw::Banner,
     today: today::TodayPage,
-    plan: plan::PlanPage,
     courses: courses::CoursesPage,
     books: books::BooksPage,
     projects: projects::ProjectsPage,
@@ -198,7 +195,6 @@ impl App {
             });
 
             let today = today::TodayPage::new(act.clone());
-            let plan = plan::PlanPage::new(act.clone());
             let courses = courses::CoursesPage::new(act.clone());
             let books = books::BooksPage::new(act.clone());
             let projects = projects::ProjectsPage::new(act.clone());
@@ -208,12 +204,6 @@ impl App {
 
             let stack = adw::ViewStack::new();
             stack.add_titled_with_icon(&today.root, Some("today"), "Today", "starred-symbolic");
-            stack.add_titled_with_icon(
-                &plan.root,
-                Some("plan"),
-                "Plan",
-                "x-office-calendar-symbolic",
-            );
             stack.add_titled_with_icon(
                 &courses.root,
                 Some("courses"),
@@ -337,7 +327,6 @@ impl App {
                 toasts,
                 banner,
                 today,
-                plan,
                 courses,
                 books,
                 projects,
@@ -359,7 +348,9 @@ impl App {
         });
 
         if let Some(page) = page {
-            app.stack.set_visible_child_name(page);
+            // The plan is part of Today now.
+            app.stack
+                .set_visible_child_name(if page == "plan" { "today" } else { page });
         }
         app.install_actions(gtk_app);
         app.update_banner();
@@ -562,9 +553,6 @@ impl App {
             Action::ClearDownloads => download_dialog::confirm_clear_history(self),
             Action::StopAllDownloads => self.downloads.stop_all(),
             Action::ResumeAllDownloads => download_dialog::resume_all(self),
-            Action::PlanStart(ord) => self.plan_change("start the block", move |conn, _, today| {
-                patrak::dayplan::start(conn, today, ord, config::now())
-            }),
             Action::PlanStartNext => self.plan_change("start the block", |conn, cfg, today| {
                 patrak::dayplan::start_next(conn, cfg, today, config::now()).map(drop)
             }),
@@ -691,7 +679,6 @@ impl App {
         }
         let snap = Rc::new(snap);
         self.today.update(&snap);
-        self.plan.update(&snap);
         self.courses.update(&snap);
         self.books.update(&snap);
         self.projects.update(&snap);

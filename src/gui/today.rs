@@ -1,3 +1,4 @@
+use super::plan::{PlanSection, target_button};
 use super::projects::{project_row, summary as project_summary};
 use super::widgets::{
     done_check, done_mark, icon_button, isolate, label, page, pill_button, placeholder_row,
@@ -5,7 +6,7 @@ use super::widgets::{
 };
 use super::{Act, Action};
 use adw::prelude::*;
-use patrak::dayplan::clock;
+use patrak::dayplan::{Target, clock};
 use patrak::db::Kind;
 use patrak::habits::{HabitStatus, Unit};
 use patrak::progress::{Snapshot, fmt_duration, item_status, short_title, streak_text};
@@ -25,8 +26,8 @@ pub struct TodayPage {
     pages_goal: adw::SpinRow,
     goals_list: gtk::ListBox,
     next_list: gtk::ListBox,
-    plan_box: gtk::Box,
-    plan_list: gtk::ListBox,
+    /// Today's blocks, and the plan buttons in the header.
+    plan: PlanSection,
     /// Today's minutes, pages and commits, next to the "Done Today" heading.
     totals: gtk::Label,
     done_list: gtk::ListBox,
@@ -35,7 +36,8 @@ pub struct TodayPage {
 
 impl TodayPage {
     pub fn new(act: Act) -> Self {
-        let (root, content) = page(720);
+        let (root, content) = page(760);
+        let plan = PlanSection::new(act.clone());
 
         let date = label("", &["title-2"]);
         date.set_hexpand(true);
@@ -44,6 +46,7 @@ impl TodayPage {
         let date_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         date_line.append(&date);
         date_line.append(&holiday);
+        date_line.append(&plan.controls);
         let summary = label("", &["dim-label"]);
         let overall = gtk::LevelBar::for_interval(0.0, 1.0);
         overall.add_css_class("goal");
@@ -55,13 +58,12 @@ impl TodayPage {
 
         let (goal_edit, minutes_goal, pages_goal) = goal_editor(&act);
         let (goals_box, goals_list) = section_with("Goals", &goal_edit);
-        let (next_box, next_list) = section("Up Next");
-        let (plan_box, plan_list) = section("Deadlines");
+        let (next_box, next_list) = section("Now");
         let totals = value_label("", &["dim-label", "numeric"]);
         let (done_box, done_list) = section_with("Done Today", &totals);
-        content.append(&goals_box);
         content.append(&next_box);
-        content.append(&plan_box);
+        content.append(&plan.section);
+        content.append(&goals_box);
         content.append(&done_box);
 
         Self {
@@ -75,8 +77,7 @@ impl TodayPage {
             pages_goal,
             goals_list,
             next_list,
-            plan_box,
-            plan_list,
+            plan,
             totals,
             done_list,
             act,
@@ -87,7 +88,7 @@ impl TodayPage {
         self.update_header(snap);
         self.update_goals(snap);
         self.update_next(snap);
-        self.update_plan(snap);
+        self.plan.update(snap);
         self.update_done(snap);
     }
 
@@ -166,19 +167,14 @@ impl TodayPage {
         {
             list.append(&project_row(status, &project_summary(status)));
         }
-        if let Some(day) = snap.day_plan.as_ref().filter(|d| d.has_goal()) {
-            list.append(&goal_row(
-                "Day plan",
-                &day.progress_text(),
-                day.share(),
-                day.met(),
-                None,
-            ));
-        }
+        // The day plan is a goal too, shown with its blocks above.
         if list.first_child().is_none() {
-            list.append(&placeholder_row(
-                "No daily goals. Set minutes or pages with the pencil button, or add a habit.",
-            ));
+            let plan_goal = snap.day_plan.as_ref().is_some_and(|d| d.has_goal());
+            list.append(&placeholder_row(if plan_goal {
+                "Only the day plan. Set minutes or pages with the pencil button, or add a habit."
+            } else {
+                "No daily goals. Set minutes or pages with the pencil button, or add a habit."
+            }));
         }
         // Leave the spinners alone while they're being edited.
         if !self.goal_edit.is_active() {
@@ -187,10 +183,17 @@ impl TodayPage {
         }
     }
 
-    /// The lecture and book to pick up, and the cards due.
+    /// The running block or the one whose time it is (the header starts and stops them), the
+    /// lecture and book to pick up, and the cards due.
     fn update_next(&self, snap: &Snapshot) {
         let (act, list) = (&self.act, &self.next_list);
         list.remove_all();
+        // What the running block is spent on gets its Play or Read on the block's row.
+        let running_target = snap
+            .day_plan
+            .as_ref()
+            .and_then(|d| d.running())
+            .map(|b| b.day.target());
         if let Some(day) = &snap.day_plan {
             let now = patrak::config::now();
             if let Some(b) = day.running() {
@@ -208,12 +211,9 @@ impl TodayPage {
                 }
                 let r = row(&snap.block_title(&b.day), &subtitle);
                 r.add_prefix(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
-                r.add_suffix(&icon_button(
-                    "media-playback-stop-symbolic",
-                    "Stop this block",
-                    act,
-                    || Action::PlanStop,
-                ));
+                if let Some(button) = target_button(snap, b.day.target(), act) {
+                    r.add_suffix(&button);
+                }
                 list.append(&r);
             }
             if let Some(d) = day.due() {
@@ -225,12 +225,11 @@ impl TodayPage {
                 };
                 let r = row(&snap.block_title(&d.day), &subtitle);
                 r.add_prefix(&gtk::Image::from_icon_name("alarm-symbolic"));
-                let ord = d.ord;
-                r.add_suffix(&pill_button("Start", act, move || Action::PlanStart(ord)));
                 list.append(&r);
             }
         }
         match snap.current_course() {
+            Some(course) if running_target == Some(&Target::Course(course.key.clone())) => {}
             Some(course) => {
                 let start = course.next.unwrap_or(0);
                 let lecture = &course.lectures[start];
@@ -262,7 +261,10 @@ impl TodayPage {
             )),
             None => list.append(&placeholder_row("Every course is finished.")),
         }
-        if let Some(book) = snap.last_book() {
+        if let Some(book) = snap
+            .last_book()
+            .filter(|b| running_target != Some(&Target::Book(b.id)))
+        {
             let r = row(&book.title, &item_status(book));
             r.add_prefix(&gtk::Image::from_icon_name(
                 "accessories-dictionary-symbolic",
@@ -284,49 +286,6 @@ impl TodayPage {
             );
             r.add_prefix(&gtk::Image::from_icon_name("dialog-question-symbolic"));
             r.add_suffix(&pill_button("Review", act, || Action::Review));
-            list.append(&r);
-        }
-    }
-
-    /// Each course with a deadline: today's share of it and whether it's on track.
-    fn update_plan(&self, snap: &Snapshot) {
-        let (act, list) = (&self.act, &self.plan_list);
-        list.remove_all();
-        let plan = snap.plan();
-        self.plan_box.set_visible(!plan.is_empty());
-        for course in plan {
-            let need = course.needed_per_day(snap.today).unwrap_or(0.0);
-            let share = if need > 0.0 {
-                course.today_secs / need
-            } else {
-                1.0
-            };
-            let today_part = if need > 0.0 {
-                format!(
-                    "{} of {} today",
-                    fmt_duration(course.today_secs),
-                    fmt_duration(need)
-                )
-            } else {
-                String::new()
-            };
-            let summary = course.plan_summary(snap.today).unwrap_or_default();
-            let subtitle = [today_part, summary]
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .collect::<Vec<_>>()
-                .join("  ·  ");
-            let r = row(&course.name, &subtitle);
-            r.set_subtitle_lines(2);
-            r.add_prefix(&done_mark(share >= 1.0));
-            r.add_suffix(&progress(share, 90));
-            if let Some(start) = course.next {
-                let key = course.key.clone();
-                r.add_suffix(&pill_button("Play", act, move || Action::Play {
-                    course_key: key.clone(),
-                    start,
-                }));
-            }
             list.append(&r);
         }
     }
