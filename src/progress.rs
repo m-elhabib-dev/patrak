@@ -173,6 +173,10 @@ pub struct Day {
     pub plan_met: u32,
     /// The plan goal's share, capped at 1.
     pub plan_share: f64,
+    /// Study and work blocks of the day's plan that were followed; counted on holidays too.
+    pub blocks_followed: u32,
+    /// Study and work blocks in the day's plan.
+    pub blocks_planned: u32,
 }
 
 impl Day {
@@ -195,6 +199,8 @@ impl std::ops::AddAssign for Day {
         self.plan_due += other.plan_due;
         self.plan_met += other.plan_met;
         self.plan_share += other.plan_share;
+        self.blocks_followed += other.blocks_followed;
+        self.blocks_planned += other.blocks_planned;
     }
 }
 
@@ -256,6 +262,38 @@ impl Goals {
     }
 }
 
+/// One daily goal over time, for the History page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalHistory {
+    pub name: String,
+    pub icon: &'static str,
+    /// Each day the goal counted (never a holiday): its share, capped at 1, and what was done,
+    /// as "45 of 60 min".
+    pub days: BTreeMap<NaiveDate, (f64, String)>,
+    pub streak: usize,
+    pub best: usize,
+}
+
+impl GoalHistory {
+    /// 0 for nothing, up to 4 for the goal met; the heatmap's levels.
+    pub fn level(&self, date: NaiveDate) -> u8 {
+        self.days
+            .get(&date)
+            .map_or(0, |&(share, _)| share_level(share))
+    }
+}
+
+/// 0 for nothing, up to 4 for a whole goal; the heatmap's levels.
+pub fn share_level(share: f64) -> u8 {
+    match share {
+        r if r <= 0.0 => 0,
+        r if r < 1.0 / 3.0 => 1,
+        r if r < 2.0 / 3.0 => 2,
+        r if r < 1.0 => 3,
+        _ => 4,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub today: NaiveDate,
@@ -281,6 +319,9 @@ pub struct Snapshot {
     pub day_plan: Option<PlanDay>,
     /// Day plan templates, by name.
     pub templates: Vec<Template>,
+    /// Every daily goal day by day: videos, reading, each habit, each project with a goal and
+    /// the day plan.
+    pub goal_history: Vec<GoalHistory>,
 }
 
 impl Snapshot {
@@ -441,18 +482,19 @@ impl Snapshot {
             .collect()
     }
 
+    /// (week's first day, goals met, goals counted) for the last `weeks` weeks, oldest first.
+    pub fn weekly_goals(&self, weeks: usize) -> Vec<(NaiveDate, u32, u32)> {
+        weekly_goals(&self.days, self.goals, &self.holidays, self.today, weeks)
+    }
+
     /// 0 for nothing, up to 4 for reaching every goal; used for heatmap colours.
     pub fn heat_level(&self, day: NaiveDate) -> u8 {
         let studied = self.studied_on(day);
         if studied.is_empty() {
             return 0;
         }
-        match self.goals.progress(studied) {
-            r if r < 1.0 / 3.0 => 1,
-            r if r < 2.0 / 3.0 => 2,
-            r if r < 1.0 => 3,
-            _ => 4,
-        }
+        // Something was done, so at least the first level.
+        share_level(self.goals.progress(studied)).max(1)
     }
 }
 
@@ -547,12 +589,17 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
             .iter()
             .map(|&(date, id, commits)| ((date, id), commits))
             .collect();
-        // Today too, so a day with nothing logged yet isn't counted as met.
-        let mut dates: BTreeSet<NaiveDate> = days.keys().copied().collect();
-        dates.extend(habit_logs.iter().map(|l| l.0));
-        dates.insert(today);
+        // Every day up to today, so a day with nothing logged still has its goals, unmet.
+        let first = days
+            .keys()
+            .chain(habit_logs.iter().map(|l| &l.0))
+            .min()
+            .copied()
+            .unwrap_or(today)
+            .min(today);
+        let dates = first.iter_days().take_while(|d| *d <= today);
         // A holiday has no goals.
-        for date in dates.into_iter().filter(|d| !holidays.contains(d)) {
+        for date in dates.filter(|d| !holidays.contains(d)) {
             let day = days.entry(date).or_default();
             for habit in habit_list.iter().filter(|h| h.created <= date) {
                 let amount = amounts.get(&(date, habit.id)).copied().unwrap_or(0);
@@ -638,13 +685,25 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         }
     }
     let mut day_plan = None;
+    // Each day the plan was a goal: (share, what was done, met).
+    let mut plan_days = BTreeMap::new();
     for (date, plan) in &day_plans {
         let status = PlanDay::new(plan, &logs, day_start, now);
+        let (followed, planned) = status.tally();
+        if planned > 0 {
+            let day = days.entry(*date).or_default();
+            day.blocks_followed = followed;
+            day.blocks_planned = planned;
+        }
         if status.has_goal() && !holidays.contains(date) {
             let day = days.entry(*date).or_default();
             day.plan_due = 1;
             day.plan_met = u32::from(status.met());
             day.plan_share = status.share();
+            plan_days.insert(
+                *date,
+                (status.share(), status.progress_text(), status.met()),
+            );
         }
         if *date == today {
             day_plan = Some(status);
@@ -653,6 +712,58 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
     let templates = dayplan::templates(conn)?;
 
     let (streak, best_streak) = streaks(&days, goals, &holidays, today);
+    let mut goal_history = study_history(&days, goals, &holidays, today);
+    goal_history.extend(habits.iter().map(|status| {
+        let h = &status.habit;
+        GoalHistory {
+            name: h.name.clone(),
+            icon: "object-select-symbolic",
+            days: habit_logs
+                .iter()
+                .filter(|l| l.1 == h.id && l.0 >= h.created && !holidays.contains(&l.0))
+                .map(|&(date, _, amount)| (date, (h.share(amount), h.progress_text(amount))))
+                .collect(),
+            streak: status.streak,
+            best: status.best_streak,
+        }
+    }));
+    goal_history.extend(
+        projects
+            .iter()
+            .filter(|status| status.project.has_goal())
+            .map(|status| {
+                let p = &status.project;
+                GoalHistory {
+                    name: p.name.clone(),
+                    icon: "applications-engineering-symbolic",
+                    days: commit_logs
+                        .iter()
+                        .filter(|l| l.1 == p.id && p.counts_on(l.0) && !holidays.contains(&l.0))
+                        .map(|&(date, _, n)| (date, (p.share(n), p.progress_text(n))))
+                        .collect(),
+                    streak: status.streak,
+                    best: status.best_streak,
+                }
+            }),
+    );
+    if !plan_days.is_empty() {
+        let (streak, best) = streaks_by(
+            plan_days.keys().copied(),
+            |d| plan_days.get(&d).is_some_and(|p| p.2),
+            |d| holidays.contains(&d),
+            today,
+        );
+        goal_history.push(GoalHistory {
+            name: "Day plan".to_owned(),
+            icon: "x-office-calendar-symbolic",
+            days: plan_days
+                .into_iter()
+                .map(|(date, (share, text, _))| (date, (share, text)))
+                .collect(),
+            streak,
+            best,
+        });
+    }
     Ok(Snapshot {
         today,
         goals,
@@ -670,7 +781,100 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         projects,
         day_plan,
         templates,
+        goal_history,
     })
+}
+
+/// The videos and reading goals day by day, those that are on.
+fn study_history(
+    days: &BTreeMap<NaiveDate, Day>,
+    goals: Goals,
+    holidays: &BTreeSet<NaiveDate>,
+    today: NaiveDate,
+) -> Vec<GoalHistory> {
+    let mut out = Vec::new();
+    let goals_on = [
+        ("Videos", "video-x-generic-symbolic", goals.minutes, "min"),
+        (
+            "Reading",
+            "accessories-dictionary-symbolic",
+            goals.pages,
+            "pages",
+        ),
+    ];
+    for (i, (name, icon, goal, unit)) in goals_on.into_iter().enumerate() {
+        if goal <= 0.0 {
+            continue;
+        }
+        let done = |day: &Day| {
+            if i == 0 {
+                day.minutes
+            } else {
+                day.pages as f64
+            }
+        };
+        let (streak, best) = streaks_by(
+            days.keys().copied(),
+            |d| days.get(&d).is_some_and(|day| done(day) >= goal),
+            |d| holidays.contains(&d),
+            today,
+        );
+        out.push(GoalHistory {
+            name: name.to_owned(),
+            icon,
+            days: days
+                .iter()
+                .filter(|(date, _)| !holidays.contains(date))
+                .map(|(&date, day)| {
+                    let n = done(day);
+                    (
+                        date,
+                        (
+                            (n / goal).clamp(0.0, 1.0),
+                            format!("{n:.0} of {goal:.0} {unit}"),
+                        ),
+                    )
+                })
+                .collect(),
+            streak,
+            best,
+        });
+    }
+    out
+}
+
+/// (week's first day, goals met, goals counted) for the last `weeks` weeks, oldest first. Holidays
+/// don't count, nor days before the first with study or a goal (commits alone came before).
+fn weekly_goals(
+    days: &BTreeMap<NaiveDate, Day>,
+    goals: Goals,
+    holidays: &BTreeSet<NaiveDate>,
+    today: NaiveDate,
+    weeks: usize,
+) -> Vec<(NaiveDate, u32, u32)> {
+    let first = days
+        .iter()
+        .find(|(_, d)| {
+            d.minutes > 0.0 || d.pages > 0 || d.habits_due + d.projects_due + d.plan_due > 0
+        })
+        .map_or(today, |(&date, _)| date);
+    let this_week = week_start(today);
+    (0..weeks as i64)
+        .rev()
+        .map(|w| {
+            let start = this_week - Duration::weeks(w);
+            let (mut met, mut total) = (0, 0);
+            for date in (0..7).map(|d| start + Duration::days(d)) {
+                if date < first || date > today || holidays.contains(&date) {
+                    continue;
+                }
+                let (m, t) = goals.tally(days.get(&date).copied().unwrap_or_default());
+                met += m;
+                total += t;
+            }
+            (start, met, total)
+        })
+        .collect()
 }
 
 fn course(key: &str, lectures: Vec<Item>, secs_per_day: f64, today: NaiveDate) -> Course {
@@ -1324,5 +1528,60 @@ mod tests {
         assert_eq!(short_title("Rust Book |", "Rust Book"), "Rust Book |");
         assert_eq!(short_title("Intro", "Rust Book"), "Intro");
         assert_eq!(short_title("- Intro", ""), "- Intro");
+    }
+
+    #[test]
+    fn weekly_goals_skip_holidays_and_days_before_tracking() {
+        // 2026-12-07 is a Monday; weeks start on Saturday.
+        let commits_only = Day {
+            commits: 3,
+            ..Day::default()
+        };
+        let days = BTreeMap::from([
+            (d("2026-11-22"), commits_only),
+            (d("2026-12-04"), studied(60.0, 0)),
+            (d("2026-12-05"), studied(60.0, 0)),
+            (d("2026-12-06"), studied(0.0, 0)),
+            (d("2026-12-07"), studied(30.0, 0)),
+        ]);
+        let holidays = BTreeSet::from([d("2026-12-06")]);
+        let weeks = weekly_goals(&days, MINUTES_ONLY, &holidays, d("2026-12-07"), 3);
+        assert_eq!(
+            weeks,
+            vec![
+                // Commits alone don't start the count.
+                (d("2026-11-21"), 0, 0),
+                // Only Friday was tracked, and Thursday isn't there.
+                (d("2026-11-28"), 1, 1),
+                // Saturday met, Sunday off, Monday not yet.
+                (d("2026-12-05"), 1, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn study_history_has_each_goal_that_is_on() {
+        let days = BTreeMap::from([
+            (d("2026-12-04"), studied(60.0, 0)),
+            (d("2026-12-05"), studied(75.0, 3)),
+            (d("2026-12-06"), studied(0.0, 0)),
+            (d("2026-12-07"), studied(30.0, 0)),
+        ]);
+        let holidays = BTreeSet::from([d("2026-12-06")]);
+        let history = study_history(&days, MINUTES_ONLY, &holidays, d("2026-12-07"));
+        assert_eq!(history.len(), 1, "reading's goal is off");
+        let videos = &history[0];
+        assert_eq!(videos.name, "Videos");
+        // The holiday neither breaks the streak nor shows as a day of the goal.
+        assert_eq!((videos.streak, videos.best), (2, 2));
+        assert!(!videos.days.contains_key(&d("2026-12-06")));
+        assert_eq!(
+            videos.days[&d("2026-12-07")],
+            (0.5, "30 of 60 min".to_owned())
+        );
+        assert_eq!(videos.days[&d("2026-12-05")].0, 1.0);
+        assert_eq!(videos.level(d("2026-12-07")), 2);
+        assert_eq!(videos.level(d("2026-12-05")), 4);
+        assert_eq!(videos.level(d("2026-12-01")), 0);
     }
 }

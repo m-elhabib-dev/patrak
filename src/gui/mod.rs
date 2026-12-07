@@ -124,7 +124,7 @@ button.holiday:checked:hover { background-color: shade(@purple_3, 1.1); }
 viewswitcher button.toggle > stack > box.wide { padding-left: 6px; padding-right: 6px; border-spacing: 4px; }
 ";
 
-/// Opens the window, showing `page` (today, courses, books, projects, habits, stats or downloads)
+/// Opens the window, showing `page` (today, courses, books, projects, habits, history or downloads)
 /// if given.
 pub fn run(page: Option<String>) {
     let app = adw::Application::builder()
@@ -230,9 +230,9 @@ impl App {
             );
             stack.add_titled_with_icon(
                 &stats.root,
-                Some("stats"),
-                "Stats",
-                "x-office-spreadsheet-symbolic",
+                Some("history"),
+                "History",
+                "document-open-recent-symbolic",
             );
             stack.add_titled_with_icon(
                 &downloads.root,
@@ -348,9 +348,13 @@ impl App {
         });
 
         if let Some(page) = page {
-            // The plan is part of Today now.
-            app.stack
-                .set_visible_child_name(if page == "plan" { "today" } else { page });
+            // The plan is part of Today now, and Stats is History.
+            let page = match page {
+                "plan" => "today",
+                "stats" => "history",
+                page => page,
+            };
+            app.stack.set_visible_child_name(page);
         }
         app.install_actions(gtk_app);
         app.update_banner();

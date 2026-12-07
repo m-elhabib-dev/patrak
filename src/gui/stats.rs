@@ -1,10 +1,14 @@
-use super::widgets::{label, page, progress, value_label};
+//! The History page: streaks, the heatmap, each goal day by day and the totals per week.
+
+use super::widgets::{label, page, placeholder_row, progress, row, section, value_label};
 use adw::prelude::*;
 use chrono::{Datelike, Duration};
-use patrak::progress::{Day, Snapshot, fmt_duration, week_start};
+use patrak::progress::{Day, GoalHistory, Snapshot, fmt_duration, streak_text, week_start};
 use patrak::projects;
 
 const WEEKS: i64 = 26;
+/// Days shown for each goal.
+const GOAL_DAYS: i64 = 14;
 
 pub struct StatsPage {
     pub root: gtk::ScrolledWindow,
@@ -13,6 +17,7 @@ pub struct StatsPage {
     this_week: gtk::Label,
     total: gtk::Label,
     heat: gtk::Grid,
+    goals: gtk::ListBox,
     weeks: gtk::Grid,
 }
 
@@ -62,6 +67,13 @@ impl StatsPage {
         ));
         content.append(&heat_box);
 
+        let (goals_box, goals) = section("Goals");
+        goals_box.append(&label(
+            &format!("The last {GOAL_DAYS} days of each goal, today last."),
+            &["dim-label", "caption"],
+        ));
+        content.append(&goals_box);
+
         let weeks = gtk::Grid::builder()
             .row_spacing(8)
             .column_spacing(12)
@@ -69,6 +81,10 @@ impl StatsPage {
         let weeks_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         weeks_box.append(&label("Per week", &["heading"]));
         weeks_box.append(&weeks);
+        weeks_box.append(&label(
+            "The bar is the share of the week’s goals met; blocks are the plan’s study and work blocks followed.",
+            &["dim-label", "caption"],
+        ));
         content.append(&weeks_box);
 
         Self {
@@ -78,6 +94,7 @@ impl StatsPage {
             this_week,
             total,
             heat,
+            goals,
             weeks,
         }
     }
@@ -155,14 +172,39 @@ impl StatsPage {
             }
         }
 
+        self.update_goals(snap);
+        self.update_weeks(snap, &weekly);
+    }
+
+    /// One row per goal: its streak and its last days as heat cells.
+    fn update_goals(&self, snap: &Snapshot) {
+        let list = &self.goals;
+        list.remove_all();
+        for goal in &snap.goal_history {
+            let streak =
+                streak_text(goal.streak, goal.best).unwrap_or_else(|| "no streak yet".into());
+            let r = row(&goal.name, &streak);
+            r.add_prefix(&gtk::Image::from_icon_name(goal.icon));
+            r.add_suffix(&goal_cells(goal, snap));
+            list.append(&r);
+        }
+        if list.first_child().is_none() {
+            list.append(&placeholder_row("No daily goals yet."));
+        }
+    }
+
+    /// Each week: the share of its goals met, then minutes, pages, commits, goals and blocks.
+    fn update_weeks(&self, snap: &Snapshot, weekly: &[(chrono::NaiveDate, Day)]) {
         clear_grid(&self.weeks);
-        let max = weekly
-            .iter()
-            .map(|w| w.1.minutes)
-            .fold(snap.goals.minutes * 7.0, f64::max)
-            .max(1.0);
-        for (i, (first, week)) in weekly.iter().enumerate() {
+        let goals = snap.weekly_goals(weekly.len());
+        for (i, ((first, week), (_, met, total))) in weekly.iter().zip(goals).enumerate() {
             let row = i as i32;
+            let cell = |text: &str, classes: &[&str], chars: i32, col: i32| {
+                let l = value_label(text, classes);
+                l.set_xalign(1.0);
+                l.set_width_chars(chars);
+                self.weeks.attach(&l, col, row, 1, 1);
+            };
             self.weeks.attach(
                 &label(
                     &first.format("%b %-d").to_string(),
@@ -173,29 +215,76 @@ impl StatsPage {
                 1,
                 1,
             );
-            let bar = progress(week.minutes / max, -1);
+            let share = if total > 0 {
+                f64::from(met) / f64::from(total)
+            } else {
+                0.0
+            };
+            let bar = progress(share, -1);
             bar.set_hexpand(true);
+            bar.set_tooltip_text(Some(&format!("{met} of {total} goals met")));
             self.weeks.attach(&bar, 1, row, 1, 1);
-            let value = value_label(&format!("{:.0} min", week.minutes), &["numeric"]);
-            value.set_xalign(1.0);
-            value.set_width_chars(8);
-            self.weeks.attach(&value, 2, row, 1, 1);
+            if total > 0 {
+                cell(&format!("{met}/{total} goals"), &["numeric"], 10, 2);
+            }
+            cell(
+                &format!("{:.0} min", week.minutes),
+                &["numeric", "dim-label"],
+                8,
+                3,
+            );
             if week.pages > 0 {
-                let pages =
-                    value_label(&format!("{} pages", week.pages), &["numeric", "dim-label"]);
-                pages.set_xalign(1.0);
-                pages.set_width_chars(10);
-                self.weeks.attach(&pages, 3, row, 1, 1);
+                cell(
+                    &format!("{} pages", week.pages),
+                    &["numeric", "dim-label"],
+                    10,
+                    4,
+                );
             }
             if week.commits > 0 {
-                let commits =
-                    value_label(&projects::count(week.commits), &["numeric", "dim-label"]);
-                commits.set_xalign(1.0);
-                commits.set_width_chars(11);
-                self.weeks.attach(&commits, 4, row, 1, 1);
+                cell(
+                    &projects::count(week.commits),
+                    &["numeric", "dim-label"],
+                    11,
+                    5,
+                );
+            }
+            if week.blocks_planned > 0 {
+                cell(
+                    &format!("{}/{} blocks", week.blocks_followed, week.blocks_planned),
+                    &["numeric", "dim-label"],
+                    11,
+                    6,
+                );
             }
         }
     }
+}
+
+/// The goal's last days as small heat cells, oldest first, each with its date and what was done.
+fn goal_cells(goal: &GoalHistory, snap: &Snapshot) -> gtk::Box {
+    let cells = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    cells.set_valign(gtk::Align::Center);
+    for back in (0..GOAL_DAYS).rev() {
+        let date = snap.today - Duration::days(back);
+        let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        cell.add_css_class("heat");
+        let mut tip = date.format("%a %-d %b").to_string();
+        if snap.is_holiday(date) {
+            cell.add_css_class("heat-holiday");
+            tip.push_str("  ·  Holiday");
+        } else {
+            cell.add_css_class(&format!("heat-{}", goal.level(date)));
+            let done = goal
+                .days
+                .get(&date)
+                .map_or("nothing", |(_, text)| text.as_str());
+            tip.push_str(&format!("  ·  {done}"));
+        }
+        cell.set_tooltip_text(Some(&tip));
+        cells.append(&cell);
+    }
+    cells
 }
 
 fn clear_grid(grid: &gtk::Grid) {

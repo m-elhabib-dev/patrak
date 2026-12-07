@@ -20,8 +20,9 @@ struct Args {
 enum Cmd {
     /// Open the window (the default when no command is given)
     Gui {
-        /// Page to open: today, plan, courses, books, projects, habits, stats or downloads
-        #[arg(long, value_parser = ["today", "plan", "courses", "books", "projects", "habits", "stats", "downloads"])]
+        /// Page to open: today, courses, books, projects, habits, history or downloads ("plan" opens
+        /// today and "stats" history)
+        #[arg(long, value_parser = ["today", "plan", "courses", "books", "projects", "habits", "history", "stats", "downloads"])]
         page: Option<String>,
     },
     /// Today's minutes and pages against the daily goals, and what's next
