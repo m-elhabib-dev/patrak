@@ -29,9 +29,10 @@ pub enum PlanCmd {
     /// Log minutes done on the running block, for habits and blocks without a course, book or
     /// project (its whole time by default)
     Done { minutes: Option<i64> },
-    /// Use a weekday's plan for today, replacing today's plan (sat, sunday, ...)
+    /// Use a weekday's plan or a template for today, replacing today's plan (sat, sunday, or a
+    /// template's name)
     Use { day: String },
-    /// List each weekday's plan
+    /// List each weekday's plan and the templates
     Week,
 }
 
@@ -61,12 +62,20 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
             let minutes = minutes.unwrap_or(running.length().round() as i64);
             dayplan::log(conn, today, running.ord, minutes)?;
         }
-        Some(PlanCmd::Use { day }) => {
-            let day: Weekday = day
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("“{day}” isn't a weekday, such as sun or sunday"))?;
-            dayplan::use_weekday(conn, cfg, today, day)?;
+        Some(PlanCmd::Use { day: name }) => {
+            let name = name.trim();
+            if let Ok(day) = name.parse::<Weekday>() {
+                dayplan::use_weekday(conn, cfg, today, day)?;
+            } else {
+                let template = snap
+                    .templates
+                    .iter()
+                    .find(|t| t.name.to_lowercase() == name.to_lowercase())
+                    .with_context(|| {
+                        format!("“{name}” isn't a weekday, such as sun or sunday, or a template")
+                    })?;
+                dayplan::use_template(conn, cfg, today, template.id)?;
+            }
         }
         Some(PlanCmd::Week) => {
             for day in dayplan::WEEK {
@@ -74,6 +83,14 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
                 match snap.week.iter().find(|p| p.day == day) {
                     Some(p) => println!("  {}  {}", bold(&name), dim(&p.summary())),
                     None => println!("  {}  {}", bold(&name), dim("no plan")),
+                }
+            }
+            if !snap.templates.is_empty() {
+                println!("\n  {}", bold("Templates"));
+                let width = snap.templates.iter().map(|t| t.name.chars().count()).max();
+                for t in &snap.templates {
+                    let name = format!("{:<1$}", t.name, width.unwrap_or(0));
+                    println!("  {}  {}", bold(&name), dim(&t.summary()));
                 }
             }
             return Ok(());
@@ -110,7 +127,7 @@ fn find_block(snap: &Snapshot, day: &PlanDay, query: &str) -> Result<usize> {
 fn print_plan(snap: &Snapshot, now: i64) {
     let Some(day) = &snap.day_plan else {
         println!(
-            "No plan for today. Plan your week on the Plan page (patrak gui --page plan), or use another day's plan: patrak plan use <weekday>"
+            "No plan for today. Plan your week on the Plan page (patrak gui --page plan), or use another day's plan or a template: patrak plan use <weekday or template>"
         );
         return;
     };

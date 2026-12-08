@@ -113,6 +113,20 @@ pub enum Action {
     },
     /// Open the Plan page, at a weekday if given.
     ShowPlan(Option<Weekday>),
+    /// Keep a plan as a template, replacing the one of the same name.
+    SaveTemplate {
+        name: String,
+        start: NaiveTime,
+        blocks: Vec<patrak::dayplan::Block>,
+    },
+    DeleteTemplate(i64),
+    /// Make a template the plan of these weekdays, every week.
+    UseTemplateOn {
+        id: i64,
+        days: Vec<Weekday>,
+    },
+    /// Use a template for today's blocks.
+    UseTemplateToday(i64),
 }
 
 pub type Act = Rc<dyn Fn(Action)>;
@@ -627,6 +641,34 @@ impl App {
                         patrak::dayplan::ensure_day(conn, cfg, today)?;
                     }
                     Ok(())
+                });
+            }
+            Action::SaveTemplate {
+                name,
+                start,
+                blocks,
+            } => {
+                self.plan_change("save the template", move |conn, _, _| {
+                    patrak::dayplan::save_template(conn, &name, start, &blocks)
+                });
+            }
+            Action::DeleteTemplate(id) => {
+                self.plan_change("delete the template", move |conn, _, _| {
+                    patrak::dayplan::delete_template(conn, id)
+                });
+            }
+            Action::UseTemplateOn { id, days } => {
+                self.plan_change("use the template", move |conn, cfg, today| {
+                    patrak::dayplan::use_template_on(conn, id, &days)?;
+                    if days.contains(&today.weekday()) {
+                        patrak::dayplan::ensure_day(conn, cfg, today)?;
+                    }
+                    Ok(())
+                });
+            }
+            Action::UseTemplateToday(id) => {
+                self.plan_change("use the template", move |conn, cfg, today| {
+                    patrak::dayplan::use_template(conn, cfg, today, id)
                 });
             }
             Action::ShowPlan(day) => {

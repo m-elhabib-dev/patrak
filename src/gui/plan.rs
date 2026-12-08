@@ -1,7 +1,7 @@
 //! Today's plan as part of the Today page: the header buttons (start the block whose time it is
-//! or stop the running one, change today's blocks, use another weekday's plan today) and the
-//! "Blocks" section, today's timetable with what was done in each. Nothing starts by itself. The
-//! week is planned on the Plan page.
+//! or stop the running one, change today's blocks, use another weekday's plan or a template today)
+//! and the "Blocks" section, today's timetable with what was done in each. Nothing starts by
+//! itself. The week is planned on the Plan page.
 
 use super::widgets::{done_mark, label, pill_button, progress, row, section_with, value_label};
 use super::{Act, Action};
@@ -84,7 +84,7 @@ impl PlanSection {
         plan_week.add_css_class("flat");
         let popover_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         popover_box.set_width_request(340);
-        popover_box.append(&label("Use a day’s plan today", &["heading"]));
+        popover_box.append(&label("Use a day’s plan or a template today", &["heading"]));
         popover_box.append(&plans);
         popover_box.append(&plan_week);
         let popover = gtk::Popover::builder().child(&popover_box).build();
@@ -191,7 +191,7 @@ impl PlanSection {
     fn no_plan_row(&self, snap: &Snapshot) -> adw::ActionRow {
         // Not a dimmed placeholder: that would grey out its button too.
         let r = row("No plan for today", "");
-        if snap.week.is_empty() {
+        if snap.week.is_empty() && snap.templates.is_empty() {
             r.set_subtitle("Split each weekday into blocks of study, work and free time; the plan becomes one of your daily goals.");
             r.set_subtitle_lines(2);
             let day = snap.today.weekday();
@@ -210,7 +210,7 @@ impl PlanSection {
         r
     }
 
-    /// Each weekday with a plan, today's first, to use today.
+    /// Each weekday with a plan, today's first, then each template, to use today.
     fn update_plans(&self, snap: &Snapshot) {
         let list = &self.plans;
         list.remove_all();
@@ -236,7 +236,24 @@ impl PlanSection {
             r.add_suffix(&b);
             list.append(&r);
         }
-        list.set_visible(!snap.week.is_empty());
+        for template in &snap.templates {
+            let r = row(
+                &template.name,
+                &format!("Template  ·  {}", template.summary()),
+            );
+            let b = gtk::Button::builder()
+                .label("Use Today")
+                .valign(gtk::Align::Center)
+                .build();
+            let (a, p, id) = (self.act.clone(), self.popover.clone(), template.id);
+            b.connect_clicked(move |_| {
+                p.popdown();
+                a(Action::UseTemplateToday(id));
+            });
+            r.add_suffix(&b);
+            list.append(&r);
+        }
+        list.set_visible(!snap.week.is_empty() || !snap.templates.is_empty());
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::config::{self, Config, days_back};
-use crate::dayplan::{self, PlanDay, Target, WeekPlan};
+use crate::dayplan::{self, PlanDay, Target, Template, WeekPlan};
 use crate::db::{self, Item, Kind};
 use crate::download::Source;
 use crate::habits::{self, HabitStatus};
@@ -319,6 +319,8 @@ pub struct Snapshot {
     pub day_plan: Option<PlanDay>,
     /// Each weekday's plan, from Saturday; days without one are left out.
     pub week: Vec<WeekPlan>,
+    /// Plans kept by name, by name.
+    pub templates: Vec<Template>,
     /// Every daily goal day by day: videos, reading, each habit, each project with a goal and
     /// the day plan.
     pub goal_history: Vec<GoalHistory>,
@@ -710,6 +712,7 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         }
     }
     let week = dayplan::week(conn)?;
+    let templates = dayplan::templates(conn)?;
 
     let (streak, best_streak) = streaks(&days, goals, &holidays, today);
     let mut goal_history = study_history(&days, goals, &holidays, today);
@@ -781,6 +784,7 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         projects,
         day_plan,
         week,
+        templates,
         goal_history,
     })
 }

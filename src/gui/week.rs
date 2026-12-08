@@ -2,6 +2,7 @@
 //! It opens on today's blocks, the ones the Today page follows, at the block running now; they
 //! change today only. A weekday's plan repeats every week. Changes are saved as they're made.
 //! Days already planned keep their own copy; Use for Today brings today's up to date.
+//! Templates are plans kept by name: the shown plan can be saved as one, and one can replace it.
 
 use super::plan_dialog::{Editor, start_row};
 use super::widgets::{label, page};
@@ -9,7 +10,7 @@ use super::{Act, Action};
 use adw::prelude::*;
 use chrono::{Datelike, NaiveTime, Timelike, Weekday};
 use gtk::glib;
-use patrak::dayplan::{self, Block, WEEK, WeekPlan, day_name, full_day_name};
+use patrak::dayplan::{self, Block, Template, WEEK, WeekPlan, day_name, full_day_name};
 use patrak::progress::Snapshot;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,6 +18,19 @@ use std::time::Duration;
 
 /// How long after the last change it's saved.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
+
+/// The templates menu: each template, to use for the shown day, and the shown plan saved as one.
+struct Templates {
+    popover: gtk::Popover,
+    /// "Use a template for Sunday".
+    title: gtk::Label,
+    list: gtk::ListBox,
+    none: gtk::Label,
+    name: gtk::Entry,
+    save: gtk::Button,
+    /// Says a template of the name typed is replaced.
+    replaces: gtk::Label,
+}
 
 /// What the page shows: today's own blocks, or a weekday's plan for every week.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +56,7 @@ struct Inner {
     copy_title: gtk::Label,
     copy_checks: Vec<(Weekday, gtk::CheckButton)>,
     clear: gtk::Button,
+    templates: Templates,
     /// Shown while the day has no blocks: buttons copying a planned day.
     empty: gtk::Box,
     copy_from: gtk::FlowBox,
@@ -134,9 +149,19 @@ impl WeekPage {
             .build();
         clear.add_css_class("flat");
 
+        let templates = Templates::new();
+        let templates_menu = gtk::MenuButton::builder()
+            .icon_name("folder-templates-symbolic")
+            .tooltip_text("Templates: use one for this day, or save this plan as one")
+            .valign(gtk::Align::Center)
+            .popover(&templates.popover)
+            .build();
+        templates_menu.add_css_class("flat");
+
         let title_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         title_line.append(&title);
         title_line.append(&use_today);
+        title_line.append(&templates_menu);
         title_line.append(&copy_menu);
         title_line.append(&clear);
         let summary = label("", &["dim-label"]);
@@ -153,7 +178,7 @@ impl WeekPage {
             .build();
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 8);
         empty.append(&label(
-            "Add blocks below, or start from another day’s plan:",
+            "Add blocks below, or start from another day’s plan or a template:",
             &["dim-label"],
         ));
         empty.append(&copy_from);
@@ -174,6 +199,7 @@ impl WeekPage {
             copy_title,
             copy_checks,
             clear,
+            templates,
             empty,
             copy_from,
             body,
@@ -246,6 +272,24 @@ impl WeekPage {
                         });
                     }
                 }
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        inner.templates.save.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.save_template();
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        inner.templates.name.connect_activate(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.save_template();
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        inner.templates.name.connect_changed(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.update_save();
             }
         });
         let weak = Rc::downgrade(&inner);
@@ -340,6 +384,18 @@ impl WeekPage {
             });
             inner.copy_from.append(&b);
         }
+        for t in &snap.templates {
+            let b = gtk::Button::with_label(&format!("Use {}", t.name));
+            b.set_tooltip_text(Some(&format!("Template  ·  {}", t.summary())));
+            let (weak, id) = (Rc::downgrade(inner), t.id);
+            b.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.use_template(id);
+                }
+            });
+            inner.copy_from.append(&b);
+        }
+        inner.update_templates(snap);
 
         // Made again only when the day's plan was changed elsewhere, not while it's edited here.
         let (day, stale) = {
@@ -364,13 +420,165 @@ impl WeekPage {
     }
 }
 
+impl Templates {
+    fn new() -> Self {
+        let title = label("", &["heading"]);
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        list.add_css_class("boxed-list");
+        let none = label("No templates yet.", &["dim-label"]);
+        let name = gtk::Entry::builder()
+            .placeholder_text("Name, such as Default day")
+            .hexpand(true)
+            .build();
+        let save = gtk::Button::builder().label("Save").build();
+        save.add_css_class("suggested-action");
+        let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        name_line.append(&name);
+        name_line.append(&save);
+        let replaces = label(
+            "A template of that name is replaced.",
+            &["dim-label", "caption"],
+        );
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_width_request(360);
+        content.append(&title);
+        content.append(&list);
+        content.append(&none);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        content.append(&label("Save this plan as a template", &["heading"]));
+        content.append(&name_line);
+        content.append(&replaces);
+        Self {
+            popover: gtk::Popover::builder().child(&content).build(),
+            title,
+            list,
+            none,
+            name,
+            save,
+            replaces,
+        }
+    }
+}
+
 impl Inner {
+    /// Each template in the menu, with Use and Delete.
+    fn update_templates(self: &Rc<Self>, snap: &Snapshot) {
+        let t = &self.templates;
+        t.list.remove_all();
+        for template in &snap.templates {
+            let r = adw::ActionRow::builder()
+                .title(template.name.as_str())
+                .subtitle(template.summary())
+                .use_markup(false)
+                .build();
+            let use_it = gtk::Button::builder()
+                .label("Use")
+                .tooltip_text("Replace the shown plan with this template")
+                .valign(gtk::Align::Center)
+                .build();
+            let (weak, id) = (Rc::downgrade(self), template.id);
+            use_it.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.templates.popover.popdown();
+                    inner.use_template(id);
+                }
+            });
+            let delete = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete this template")
+                .valign(gtk::Align::Center)
+                .build();
+            delete.add_css_class("flat");
+            let (weak, template) = (Rc::downgrade(self), template.clone());
+            delete.connect_clicked(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.templates.popover.popdown();
+                    inner.confirm_delete(&template);
+                }
+            });
+            r.add_suffix(&use_it);
+            r.add_suffix(&delete);
+            t.list.append(&r);
+        }
+        t.list.set_visible(!snap.templates.is_empty());
+        t.none.set_visible(snap.templates.is_empty());
+        self.update_save();
+    }
+
+    /// Save works with a name and blocks; it says when it replaces a template.
+    fn update_save(&self) {
+        let state = self.state.borrow();
+        let t = &self.templates;
+        let name = t.name.text();
+        let name = name.trim();
+        let has_blocks = state
+            .editor
+            .as_ref()
+            .is_some_and(|e| !e.blocks().is_empty());
+        let replaces = state.snap.as_ref().is_some_and(|s| {
+            s.templates
+                .iter()
+                .any(|t| t.name.to_lowercase() == name.to_lowercase())
+        });
+        t.save.set_sensitive(has_blocks && !name.is_empty());
+        t.save.set_label(if replaces { "Replace" } else { "Save" });
+        t.replaces.set_visible(replaces);
+    }
+
+    fn save_template(&self) {
+        let (start, blocks) = {
+            let state = self.state.borrow();
+            let Some(editor) = &state.editor else { return };
+            (editor.start(), editor.blocks())
+        };
+        let name = self.templates.name.text().trim().to_owned();
+        if name.is_empty() || blocks.is_empty() {
+            return;
+        }
+        self.templates.name.set_text("");
+        (self.act)(Action::SaveTemplate {
+            name,
+            start,
+            blocks,
+        });
+    }
+
+    /// The template becomes the shown weekday's plan, or today's blocks.
+    fn use_template(&self, id: i64) {
+        self.flush();
+        let day = self.state.borrow().day;
+        (self.act)(match day {
+            Sel::Today => Action::UseTemplateToday(id),
+            Sel::Day(day) => Action::UseTemplateOn {
+                id,
+                days: vec![day],
+            },
+        });
+    }
+
+    fn confirm_delete(&self, template: &Template) {
+        let alert = adw::AlertDialog::new(
+            Some(&format!("Delete the template “{}”?", template.name)),
+            Some("Days that use its plan keep it."),
+        );
+        alert.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        alert.set_default_response(Some("cancel"));
+        alert.set_close_response("cancel");
+        let (act, id) = (self.act.clone(), template.id);
+        alert.connect_response(Some("delete"), move |_, _| act(Action::DeleteTemplate(id)));
+        alert.present(Some(&self.root));
+    }
+
     fn select(self: &Rc<Self>, day: Sel) {
         {
             let state = self.state.borrow();
-            let fresh = state.snap.as_ref().is_some_and(|s| {
-                state.pending.is_some() || stored_plan(s, day) == state.known
-            });
+            let fresh = state
+                .snap
+                .as_ref()
+                .is_some_and(|s| state.pending.is_some() || stored_plan(s, day) == state.known);
             if state.day == day && state.editor.is_some() && fresh {
                 return;
             }
@@ -529,10 +737,8 @@ impl Inner {
         };
         match day {
             Sel::Today => {
-                self.title.set_label(&format!(
-                    "Today, {}",
-                    today.format("%A %-d %B")
-                ));
+                self.title
+                    .set_label(&format!("Today, {}", today.format("%A %-d %B")));
                 self.summary.set_label(&if has_blocks {
                     format!(
                         "Changes today only; {} changes every week  ·  {}",
@@ -545,6 +751,9 @@ impl Inner {
                     "No plan today".to_owned()
                 });
                 self.copy_title.set_label("Copy today’s blocks to");
+                self.templates
+                    .title
+                    .set_label("Use a template for today’s blocks");
             }
             Sel::Day(day) => {
                 self.title.set_label(&if today.weekday() == day {
@@ -559,6 +768,9 @@ impl Inner {
                 });
                 self.copy_title
                     .set_label(&format!("Copy {} to", full_day_name(day)));
+                self.templates
+                    .title
+                    .set_label(&format!("Use a template for every {}", full_day_name(day)));
             }
         }
         let weekday = match day {
@@ -574,17 +786,20 @@ impl Inner {
             c.set_visible(weekday != Some(*d));
         }
         let others = snap.week.iter().any(|p| weekday != Some(p.day));
-        self.empty.set_visible(!has_blocks && others);
+        self.empty
+            .set_visible(!has_blocks && (others || !snap.templates.is_empty()));
         let mut child = self.copy_from.first_child();
         let mut i = 0;
         while let Some(c) = child {
-            // Every day but this one.
+            // Every day but this one, then every template.
             if let Some(plan) = snap.week.get(i) {
                 c.set_visible(weekday != Some(plan.day));
             }
             child = c.next_sibling();
             i += 1;
         }
+        drop(state);
+        self.update_save();
     }
 }
 

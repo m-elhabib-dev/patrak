@@ -208,19 +208,38 @@ impl WeekPlan {
 
     /// "10:30–22:30  ·  12 blocks  ·  12h"
     pub fn summary(&self) -> String {
-        format!(
-            "{}–{}  ·  {} {}  ·  {}h",
-            self.start.format("%H:%M"),
-            self.end().format("%H:%M"),
-            self.blocks.len(),
-            if self.blocks.len() == 1 {
-                "block"
-            } else {
-                "blocks"
-            },
-            self.hours()
-        )
+        summary(self.start, &self.blocks)
     }
+}
+
+/// A plan kept by name, such as "Default day", to put on any weekday or on today.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template {
+    pub id: i64,
+    pub name: String,
+    /// When the first block starts, always on the half hour.
+    pub start: NaiveTime,
+    pub blocks: Vec<Block>,
+}
+
+impl Template {
+    /// "04:30–22:30  ·  11 blocks  ·  18h"
+    pub fn summary(&self) -> String {
+        summary(self.start, &self.blocks)
+    }
+}
+
+/// "10:30–22:30  ·  12 blocks  ·  12h"
+fn summary(start: NaiveTime, blocks: &[Block]) -> String {
+    let hours: i64 = blocks.iter().map(Block::hours).sum();
+    format!(
+        "{}–{}  ·  {} {}  ·  {}h",
+        start.format("%H:%M"),
+        (start + Duration::hours(hours)).format("%H:%M"),
+        blocks.len(),
+        if blocks.len() == 1 { "block" } else { "blocks" },
+        hours
+    )
 }
 
 /// The plan of `date`'s weekday.
@@ -785,6 +804,118 @@ pub fn copy_week_day(conn: &Connection, from: Weekday, to: &[Weekday]) -> Result
             write_week_day(conn, day, start, &blocks)?;
         }
         Ok(())
+    })
+}
+
+/// Every template, by name.
+pub fn templates(conn: &Connection) -> Result<Vec<Template>> {
+    let mut stmt = conn.prepare("SELECT id, name, start FROM plan_templates ORDER BY name")?;
+    let heads: Vec<(i64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut blocks = conn.prepare(&format!(
+        "SELECT {BLOCK_COLS} FROM plan_template_blocks WHERE template_id = ?1 ORDER BY ord"
+    ))?;
+    let mut out = Vec::new();
+    for (id, name, start) in heads {
+        out.push(Template {
+            id,
+            name,
+            start: on_the_half_hour(crate::config::parse_hhmm(&start).unwrap_or(NaiveTime::MIN)),
+            blocks: blocks
+                .query_map([id], |r| block_from_row(r, 0))?
+                .collect::<rusqlite::Result<_>>()?,
+        });
+    }
+    Ok(out)
+}
+
+pub fn template(conn: &Connection, id: i64) -> Result<Template> {
+    match templates(conn)?.into_iter().find(|t| t.id == id) {
+        Some(t) => Ok(t),
+        None => bail!("that template no longer exists"),
+    }
+}
+
+/// Keeps a plan as the template `name`, replacing the one of that name (case ignored).
+pub fn save_template(
+    conn: &Connection,
+    name: &str,
+    start: NaiveTime,
+    blocks: &[Block],
+) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("a template needs a name");
+    }
+    if blocks.is_empty() {
+        bail!("a template needs blocks");
+    }
+    db::atomically(conn, || {
+        let start = on_the_half_hour(start).format("%H:%M").to_string();
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM plan_templates WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match id {
+            Some(id) => {
+                conn.execute(
+                    "UPDATE plan_templates SET name = ?2, start = ?3 WHERE id = ?1",
+                    params![id, name, start],
+                )?;
+                conn.execute(
+                    "DELETE FROM plan_template_blocks WHERE template_id = ?1",
+                    [id],
+                )?;
+                id
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO plan_templates (name, start) VALUES (?1, ?2)",
+                    params![name, start],
+                )?;
+                conn.last_insert_rowid()
+            }
+        };
+        for (ord, b) in blocks.iter().enumerate() {
+            let (kind, tk, tr, label, minutes) = block_params(b);
+            conn.execute(
+                &format!(
+                    "INSERT INTO plan_template_blocks (template_id, ord, {BLOCK_COLS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![id, ord as i64, kind, tk, tr, label, minutes],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+pub fn delete_template(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM plan_templates WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Makes the template `id` the plan of each of `days`, every week.
+pub fn use_template_on(conn: &Connection, id: i64, days: &[Weekday]) -> Result<()> {
+    db::atomically(conn, || {
+        let t = template(conn, id)?;
+        for &day in days {
+            write_week_day(conn, day, t.start, &t.blocks)?;
+        }
+        Ok(())
+    })
+}
+
+/// Gives `date` the blocks of the template `id`. A block that stays the same at the same place
+/// keeps what happened to it.
+pub fn use_template(conn: &Connection, cfg: &Config, date: NaiveDate, id: i64) -> Result<()> {
+    db::atomically(conn, || {
+        let t = template(conn, id)?;
+        set_day_blocks(conn, cfg, date, t.start, &t.blocks)
     })
 }
 
@@ -1484,6 +1615,63 @@ mod tests {
         // Copying a day without a plan clears the others.
         copy_week_day(&conn, Weekday::Mon, &[Weekday::Wed]).unwrap();
         assert!(week_plan(&conn, Weekday::Wed).unwrap().is_none());
+    }
+
+    #[test]
+    fn templates_are_kept_by_name_and_put_on_days() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let cfg = Config::default();
+        let blocks = vec![
+            Block::new(Kind::Free, Target::None, "Fajr", 60),
+            Block::new(Kind::Work, Target::None, " CodeCrafters ", 90),
+        ];
+        assert!(save_template(&conn, "  ", t("04:30"), &blocks).is_err());
+        assert!(save_template(&conn, "Empty", t("04:30"), &[]).is_err());
+        save_template(&conn, "Default day", t("04:10"), &blocks).unwrap();
+        save_template(&conn, "Away", t("09:30"), &blocks[..1]).unwrap();
+        let all = templates(&conn).unwrap();
+        let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Away", "Default day"]);
+        let default = &all[1];
+        assert_eq!(default.start, t("04:30"));
+        assert_eq!(default.blocks, stored(&blocks));
+        assert_eq!(default.summary(), "04:30–07:30  ·  2 blocks  ·  3h");
+
+        // The same name, in other case, replaces it and keeps its id.
+        save_template(&conn, "default DAY", t("05:30"), &blocks[..1]).unwrap();
+        let again = template(&conn, default.id).unwrap();
+        assert_eq!(
+            (again.name.as_str(), again.start),
+            ("default DAY", t("05:30"))
+        );
+        assert_eq!(again.blocks.len(), 1);
+        assert_eq!(templates(&conn).unwrap().len(), 2);
+
+        use_template_on(&conn, default.id, &[Weekday::Sun, Weekday::Mon]).unwrap();
+        let week = super::week(&conn).unwrap();
+        let days: Vec<(Weekday, NaiveTime, usize)> = week
+            .iter()
+            .map(|p| (p.day, p.start, p.blocks.len()))
+            .collect();
+        assert_eq!(
+            days,
+            [(Weekday::Sun, t("05:30"), 1), (Weekday::Mon, t("05:30"), 1)]
+        );
+
+        let date = d("2026-12-01");
+        use_template(&conn, &cfg, date, all[0].id).unwrap();
+        let day = day_plan(&conn, date).unwrap().unwrap();
+        assert_eq!(
+            (clock(day.start), day.blocks.len()),
+            ("09:30".to_owned(), 1)
+        );
+
+        // Deleting a template leaves the days it was put on alone.
+        delete_template(&conn, default.id).unwrap();
+        assert!(template(&conn, default.id).is_err());
+        assert!(use_template_on(&conn, default.id, &[Weekday::Tue]).is_err());
+        assert_eq!(super::week(&conn).unwrap().len(), 2);
+        assert!(day_plan(&conn, date).unwrap().is_some());
     }
 
     #[test]
