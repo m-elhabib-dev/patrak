@@ -1,6 +1,7 @@
-//! The Plan page: the week from Saturday, and the chosen weekday's plan edited in place. A
-//! weekday's plan repeats every week, and changes are saved as they're made. Days already planned
-//! keep their own copy; Use for Today brings today's up to date.
+//! The Plan page: today's blocks, the week from Saturday, and the chosen one edited in place.
+//! It opens on today's blocks, the ones the Today page follows, at the block running now; they
+//! change today only. A weekday's plan repeats every week. Changes are saved as they're made.
+//! Days already planned keep their own copy; Use for Today brings today's up to date.
 
 use super::plan_dialog::{Editor, start_row};
 use super::widgets::{label, page};
@@ -17,6 +18,13 @@ use std::time::Duration;
 /// How long after the last change it's saved.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
 
+/// What the page shows: today's own blocks, or a weekday's plan for every week.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sel {
+    Today,
+    Day(Weekday),
+}
+
 pub struct WeekPage {
     pub root: gtk::ScrolledWindow,
     inner: Rc<Inner>,
@@ -25,6 +33,7 @@ pub struct WeekPage {
 struct Inner {
     act: Act,
     root: gtk::ScrolledWindow,
+    today: gtk::ToggleButton,
     days: Vec<(Weekday, gtk::ToggleButton)>,
     title: gtk::Label,
     summary: gtk::Label,
@@ -42,10 +51,10 @@ struct Inner {
 }
 
 struct State {
-    day: Weekday,
+    day: Sel,
     snap: Option<Rc<Snapshot>>,
     editor: Option<Rc<Editor>>,
-    /// The day's plan as last loaded or saved, as it's stored; `None` for no plan.
+    /// The plan shown as last loaded or saved, as it's stored; `None` for no plan.
     known: Option<(NaiveTime, Vec<Block>)>,
     /// The save waiting for edits to settle.
     pending: Option<glib::SourceId>,
@@ -60,17 +69,23 @@ impl WeekPage {
             .halign(gtk::Align::Fill)
             .build();
         days_line.add_css_class("linked");
+        days_line.set_hexpand(true);
+        let today = gtk::ToggleButton::builder()
+            .label("Today")
+            .tooltip_text("Today’s blocks: changes here are for today only")
+            .build();
         let mut days: Vec<(Weekday, gtk::ToggleButton)> = Vec::new();
         for day in WEEK {
             let b = gtk::ToggleButton::builder().label(day_name(day)).build();
             b.add_css_class("week-day");
-            if let Some((_, first)) = days.first() {
-                b.set_group(Some(first));
-            }
+            b.set_group(Some(&today));
             days_line.append(&b);
             days.push((day, b));
         }
-        content.append(&days_line);
+        let top_line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        top_line.append(&today);
+        top_line.append(&days_line);
+        content.append(&top_line);
 
         let title = label("", &["title-2"]);
         title.set_hexpand(true);
@@ -150,6 +165,7 @@ impl WeekPage {
         let inner = Rc::new(Inner {
             act,
             root: root.clone(),
+            today,
             days,
             title,
             summary,
@@ -162,7 +178,7 @@ impl WeekPage {
             copy_from,
             body,
             state: RefCell::new(State {
-                day: patrak::config::Config::default().today().weekday(),
+                day: Sel::Today,
                 snap: None,
                 editor: None,
                 known: None,
@@ -170,21 +186,24 @@ impl WeekPage {
             }),
         });
 
-        for (day, b) in &inner.days {
-            let (weak, day) = (Rc::downgrade(&inner), *day);
+        let buttons = std::iter::once((Sel::Today, &inner.today))
+            .chain(inner.days.iter().map(|(d, b)| (Sel::Day(*d), b)));
+        for (sel, b) in buttons {
+            let weak = Rc::downgrade(&inner);
             b.connect_toggled(move |b| {
                 if b.is_active()
                     && let Some(inner) = weak.upgrade()
                 {
-                    inner.select(day);
+                    inner.select(sel);
                 }
             });
         }
         let weak = Rc::downgrade(&inner);
         inner.use_today.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade() {
+            if let Some(inner) = weak.upgrade()
+                && let Sel::Day(day) = inner.state.borrow().day
+            {
                 inner.flush();
-                let day = inner.state.borrow().day;
                 (inner.act)(Action::PlanUseDay(day));
             }
         });
@@ -193,18 +212,40 @@ impl WeekPage {
             let Some(inner) = weak.upgrade() else { return };
             p.popdown();
             inner.flush();
-            let from = inner.state.borrow().day;
+            let sel = inner.state.borrow().day;
             let to: Vec<Weekday> = inner
                 .copy_checks
                 .iter()
-                .filter(|(day, c)| c.is_active() && *day != from)
+                .filter(|(day, c)| c.is_active() && sel != Sel::Day(*day))
                 .map(|(day, _)| *day)
                 .collect();
             for (_, c) in &inner.copy_checks {
                 c.set_active(false);
             }
-            if !to.is_empty() {
-                (inner.act)(Action::CopyWeekDay { from, to });
+            if to.is_empty() {
+                return;
+            }
+            match sel {
+                Sel::Day(from) => (inner.act)(Action::CopyWeekDay { from, to }),
+                // Today's blocks become those weekdays' plans.
+                Sel::Today => {
+                    let Some((start, blocks)) = inner
+                        .state
+                        .borrow()
+                        .editor
+                        .as_ref()
+                        .map(|e| (e.start(), e.blocks()))
+                    else {
+                        return;
+                    };
+                    for day in to {
+                        (inner.act)(Action::SaveWeekDay {
+                            day,
+                            start,
+                            blocks: blocks.clone(),
+                        });
+                    }
+                }
             }
         });
         let weak = Rc::downgrade(&inner);
@@ -224,15 +265,43 @@ impl WeekPage {
         }
     }
 
+    /// Opens today's blocks at the one running now, to change it.
+    pub fn show_today(&self) {
+        if self.inner.state.borrow().snap.is_none() {
+            return;
+        }
+        self.inner.today.set_active(true);
+        // Already open: still made again if today's blocks changed meanwhile.
+        self.inner.select(Sel::Today);
+        let row = self.inner.mark_now();
+        if let Some(row) = row {
+            let root = self.inner.root.clone();
+            // Once the blocks are laid out, when it's out of view: a third of the way down, with
+            // the blocks around it in view.
+            glib::idle_add_local_once(move || {
+                let Some(content) = root.child().and_then(|v| v.first_child()) else {
+                    return;
+                };
+                if let Some(bounds) = row.compute_bounds(&content) {
+                    let adj = root.vadjustment();
+                    let (top, bottom) = (
+                        f64::from(bounds.y()),
+                        f64::from(bounds.y() + bounds.height()),
+                    );
+                    if top < adj.value() || bottom > adj.value() + adj.page_size() {
+                        adj.set_value(top - adj.page_size() / 3.0);
+                    }
+                }
+            });
+        }
+    }
+
     pub fn update(&self, snap: &Rc<Snapshot>) {
         let inner = &self.inner;
         let first = inner.state.borrow().snap.is_none();
         inner.state.borrow_mut().snap = Some(snap.clone());
         if first {
-            // Open on today's weekday.
-            let today = snap.today.weekday();
-            inner.state.borrow_mut().day = today;
-            self.show_day(today);
+            self.show_today();
         }
         let today = snap.today.weekday();
         for (day, b) in &inner.days {
@@ -259,8 +328,14 @@ impl WeekPage {
             let (weak, from) = (Rc::downgrade(inner), plan.day);
             b.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    let to = vec![inner.state.borrow().day];
-                    (inner.act)(Action::CopyWeekDay { from, to });
+                    let sel = inner.state.borrow().day;
+                    (inner.act)(match sel {
+                        Sel::Today => Action::PlanUseDay(from),
+                        Sel::Day(day) => Action::CopyWeekDay {
+                            from,
+                            to: vec![day],
+                        },
+                    });
                 }
             });
             inner.copy_from.append(&b);
@@ -279,6 +354,7 @@ impl WeekPage {
             inner.load(day);
         } else {
             inner.update_header();
+            inner.mark_now();
         }
     }
 
@@ -289,9 +365,15 @@ impl WeekPage {
 }
 
 impl Inner {
-    fn select(self: &Rc<Self>, day: Weekday) {
-        if self.state.borrow().day == day && self.state.borrow().editor.is_some() {
-            return;
+    fn select(self: &Rc<Self>, day: Sel) {
+        {
+            let state = self.state.borrow();
+            let fresh = state.snap.as_ref().is_some_and(|s| {
+                state.pending.is_some() || stored_plan(s, day) == state.known
+            });
+            if state.day == day && state.editor.is_some() && fresh {
+                return;
+            }
         }
         self.flush();
         self.state.borrow_mut().day = day;
@@ -299,7 +381,7 @@ impl Inner {
     }
 
     /// Shows `day`'s plan as stored.
-    fn load(self: &Rc<Self>, day: Weekday) {
+    fn load(self: &Rc<Self>, day: Sel) {
         let Some(snap) = self.state.borrow().snap.clone() else {
             return;
         };
@@ -333,6 +415,14 @@ impl Inner {
             state.known = known;
         }
         self.update_header();
+        self.mark_now();
+    }
+
+    /// Marks the block running now when today's blocks are shown; returns its row.
+    fn mark_now(&self) -> Option<gtk::ListBoxRow> {
+        let state = self.state.borrow();
+        let now = (state.day == Sel::Today).then(|| chrono::Local::now().time());
+        state.editor.as_ref()?.set_now(now)
     }
 
     /// After every change: the summary follows, and it's saved once the changes settle.
@@ -365,13 +455,25 @@ impl Inner {
             let Some(editor) = &state.editor else { return };
             (state.day, editor.start(), editor.blocks())
         };
-        self.state.borrow_mut().known =
-            (!blocks.is_empty()).then(|| (start, dayplan::stored(&blocks)));
-        (self.act)(Action::SaveWeekDay { day, start, blocks });
+        match day {
+            Sel::Day(day) => {
+                self.state.borrow_mut().known =
+                    (!blocks.is_empty()).then(|| (start, dayplan::stored(&blocks)));
+                (self.act)(Action::SaveWeekDay { day, start, blocks });
+            }
+            // Without blocks today would get its weekday's plan again, so it waits for one.
+            Sel::Today if blocks.is_empty() => {}
+            Sel::Today => {
+                self.state.borrow_mut().known = Some((start, dayplan::stored(&blocks)));
+                (self.act)(Action::SaveTodayBlocks { start, blocks });
+            }
+        }
     }
 
     fn confirm_clear(self: &Rc<Self>) {
-        let day = self.state.borrow().day;
+        let Sel::Day(day) = self.state.borrow().day else {
+            return;
+        };
         let alert = adw::AlertDialog::new(
             Some(&format!("Clear {}’s plan?", full_day_name(day))),
             Some(
@@ -413,47 +515,72 @@ impl Inner {
             .map(|e| e.blocks())
             .unwrap_or_default();
         let has_blocks = !blocks.is_empty();
-        let is_today = state
-            .snap
-            .as_ref()
-            .is_some_and(|s| s.today.weekday() == day);
-        self.title.set_label(&if is_today {
-            format!("{} (today)", full_day_name(day))
-        } else {
-            full_day_name(day).to_owned()
-        });
-        self.summary.set_label(&match &state.editor {
-            Some(editor) if has_blocks => format!(
-                "Every {}  ·  {}",
-                full_day_name(day),
+        let Some(snap) = &state.snap else { return };
+        let today = snap.today;
+        let summary = |weekday| {
+            state.editor.as_ref().map_or_else(String::new, |editor| {
                 WeekPlan {
-                    day,
+                    day: weekday,
                     start: editor.start(),
-                    blocks,
+                    blocks: blocks.clone(),
                 }
                 .summary()
-            ),
-            _ => format!("No plan: new {}s start without blocks", full_day_name(day)),
-        });
-        self.use_today.set_visible(is_today && has_blocks);
-        self.copy_menu.set_sensitive(has_blocks);
-        self.clear.set_sensitive(state.known.is_some());
-        self.copy_title
-            .set_label(&format!("Copy {} to", full_day_name(day)));
-        for (d, c) in &self.copy_checks {
-            c.set_visible(*d != day);
+            })
+        };
+        match day {
+            Sel::Today => {
+                self.title.set_label(&format!(
+                    "Today, {}",
+                    today.format("%A %-d %B")
+                ));
+                self.summary.set_label(&if has_blocks {
+                    format!(
+                        "Changes today only; {} changes every week  ·  {}",
+                        full_day_name(today.weekday()),
+                        summary(today.weekday())
+                    )
+                } else if state.known.is_some() {
+                    "Add a block: today keeps its blocks until it has one".to_owned()
+                } else {
+                    "No plan today".to_owned()
+                });
+                self.copy_title.set_label("Copy today’s blocks to");
+            }
+            Sel::Day(day) => {
+                self.title.set_label(&if today.weekday() == day {
+                    format!("{} (today)", full_day_name(day))
+                } else {
+                    full_day_name(day).to_owned()
+                });
+                self.summary.set_label(&if has_blocks {
+                    format!("Every {}  ·  {}", full_day_name(day), summary(day))
+                } else {
+                    format!("No plan: new {}s start without blocks", full_day_name(day))
+                });
+                self.copy_title
+                    .set_label(&format!("Copy {} to", full_day_name(day)));
+            }
         }
-        let others = state
-            .snap
-            .as_ref()
-            .is_some_and(|s| s.week.iter().any(|p| p.day != day));
+        let weekday = match day {
+            Sel::Day(d) => Some(d),
+            Sel::Today => None,
+        };
+        self.use_today
+            .set_visible(weekday == Some(today.weekday()) && has_blocks);
+        self.copy_menu.set_sensitive(has_blocks);
+        self.clear.set_visible(weekday.is_some());
+        self.clear.set_sensitive(state.known.is_some());
+        for (d, c) in &self.copy_checks {
+            c.set_visible(weekday != Some(*d));
+        }
+        let others = snap.week.iter().any(|p| weekday != Some(p.day));
         self.empty.set_visible(!has_blocks && others);
         let mut child = self.copy_from.first_child();
         let mut i = 0;
         while let Some(c) = child {
             // Every day but this one.
-            if let Some(plan) = state.snap.as_ref().and_then(|s| s.week.get(i)) {
-                c.set_visible(plan.day != day);
+            if let Some(plan) = snap.week.get(i) {
+                c.set_visible(weekday != Some(plan.day));
             }
             child = c.next_sibling();
             i += 1;
@@ -461,12 +588,24 @@ impl Inner {
     }
 }
 
-/// `day`'s plan as stored: its start and blocks, or `None` without one.
-fn stored_plan(snap: &Snapshot, day: Weekday) -> Option<(NaiveTime, Vec<Block>)> {
-    snap.week
-        .iter()
-        .find(|p| p.day == day)
-        .map(|p| (p.start, p.blocks.clone()))
+/// The plan of `day` as stored: its start and blocks, or `None` without one.
+fn stored_plan(snap: &Snapshot, day: Sel) -> Option<(NaiveTime, Vec<Block>)> {
+    match day {
+        Sel::Day(day) => snap
+            .week
+            .iter()
+            .find(|p| p.day == day)
+            .map(|p| (p.start, p.blocks.clone())),
+        Sel::Today => {
+            let plan = snap.day_plan.as_ref()?;
+            let first = plan.blocks.first()?;
+            let start = chrono::DateTime::from_timestamp(first.slot.start, 0)?
+                .with_timezone(&chrono::Local)
+                .time();
+            let blocks: Vec<Block> = plan.blocks.iter().map(|b| b.day.block.clone()).collect();
+            Some((start, dayplan::stored(&blocks)))
+        }
+    }
 }
 
 fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {

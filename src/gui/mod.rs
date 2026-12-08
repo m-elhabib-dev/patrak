@@ -101,6 +101,11 @@ pub enum Action {
         start: NaiveTime,
         blocks: Vec<patrak::dayplan::Block>,
     },
+    /// Change today's blocks only, from the Plan page.
+    SaveTodayBlocks {
+        start: NaiveTime,
+        blocks: Vec<patrak::dayplan::Block>,
+    },
     /// Give other weekdays the same plan.
     CopyWeekDay {
         from: Weekday,
@@ -381,6 +386,16 @@ impl App {
         app.watch_sources();
         download_dialog::restore(&app);
 
+        // The Plan page always opens on today's plan, at the block running now.
+        let weak = Rc::downgrade(&app);
+        app.stack.connect_visible_child_name_notify(move |stack| {
+            if let Some(app) = weak.upgrade()
+                && stack.visible_child_name().as_deref() == Some("plan")
+            {
+                app.week.show_today();
+            }
+        });
+
         let weak = Rc::downgrade(&app);
         app.banner.connect_button_clicked(move |_| {
             if let Some(app) = weak.upgrade() {
@@ -600,6 +615,11 @@ impl App {
                     Ok(())
                 });
             }
+            Action::SaveTodayBlocks { start, blocks } => {
+                self.plan_change("save today’s blocks", move |conn, cfg, today| {
+                    patrak::dayplan::set_day_blocks(conn, cfg, today, start, &blocks)
+                });
+            }
             Action::CopyWeekDay { from, to } => {
                 self.plan_change("copy the plan", move |conn, cfg, today| {
                     patrak::dayplan::copy_week_day(conn, from, &to)?;
@@ -610,10 +630,11 @@ impl App {
                 });
             }
             Action::ShowPlan(day) => {
+                // Opens on today's plan; a day asked for replaces it.
+                self.stack.set_visible_child_name("plan");
                 if let Some(day) = day {
                     self.week.show_day(day);
                 }
-                self.stack.set_visible_child_name("plan");
             }
             Action::OpenUrl(url) => {
                 gtk::UriLauncher::new(&url).launch(

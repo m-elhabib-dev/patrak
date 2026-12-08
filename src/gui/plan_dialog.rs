@@ -9,7 +9,7 @@ use chrono::{NaiveTime, Timelike};
 use patrak::dayplan::{self, Block, Kind, Target};
 use patrak::db;
 use patrak::progress::Snapshot;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The choices for what a block is spent on.
@@ -68,6 +68,10 @@ pub struct Editor {
     start: adw::ComboRow,
     /// Each row's start time, updated as blocks change.
     times: RefCell<Vec<gtk::Label>>,
+    /// Each block's row.
+    rows: RefCell<Vec<gtk::ListBoxRow>>,
+    /// The time of day to mark the block of, when the plan is today's.
+    now: Cell<Option<NaiveTime>>,
     total: gtk::Label,
     /// The list, the total and the Add Block button.
     pub widget: gtk::Box,
@@ -104,6 +108,8 @@ impl Editor {
             list,
             start: start.clone(),
             times: RefCell::new(Vec::new()),
+            rows: RefCell::new(Vec::new()),
+            now: Cell::new(None),
             total,
             widget,
             on_change: RefCell::new(None),
@@ -134,6 +140,38 @@ impl Editor {
         hour_start(self.start.selected())
     }
 
+    /// Marks the block running at `now`, or none; it follows as blocks change. Returns its row.
+    pub fn set_now(&self, now: Option<NaiveTime>) -> Option<gtk::ListBoxRow> {
+        self.now.set(now);
+        self.mark_now()
+    }
+
+    /// The block whose time holds `now`, counting a plan that runs past midnight.
+    fn now_index(&self) -> Option<usize> {
+        let now = self.now.get()?;
+        let since = (now - self.start()).num_minutes().rem_euclid(24 * 60);
+        let mut end = 0;
+        self.blocks.borrow().iter().position(|b| {
+            end += b.hours() * 60;
+            since < end
+        })
+    }
+
+    fn mark_now(&self) -> Option<gtk::ListBoxRow> {
+        let current = self.now_index();
+        let rows = self.rows.borrow();
+        for (i, row) in rows.iter().enumerate() {
+            if Some(i) == current {
+                row.add_css_class("plan-current");
+                row.set_tooltip_text(Some("Now"));
+            } else {
+                row.remove_css_class("plan-current");
+                row.set_tooltip_text(None);
+            }
+        }
+        current.and_then(|i| rows.get(i).cloned())
+    }
+
     pub fn connect_changed(&self, f: impl Fn() + 'static) {
         *self.on_change.borrow_mut() = Some(Box::new(f));
     }
@@ -147,10 +185,12 @@ impl Editor {
     fn render(self: &Rc<Self>) {
         self.list.remove_all();
         self.times.borrow_mut().clear();
+        self.rows.borrow_mut().clear();
         let count = self.blocks.borrow().len();
         for i in 0..count {
             let row = self.block_row(i, count);
             self.list.append(&row);
+            self.rows.borrow_mut().push(row);
         }
         if count == 0 {
             let r = adw::ActionRow::builder().title("No blocks yet").build();
@@ -160,8 +200,9 @@ impl Editor {
         self.update_times();
     }
 
-    /// Shows when each block starts and how long the plan runs.
+    /// Shows when each block starts, which runs now and how long the plan runs.
     fn update_times(&self) {
+        self.mark_now();
         let blocks = self.blocks.borrow();
         let times = self.times.borrow();
         let mut t = hour_start(self.start.selected());
