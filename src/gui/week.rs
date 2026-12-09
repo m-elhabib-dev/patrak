@@ -226,9 +226,10 @@ impl WeekPage {
         }
         let weak = Rc::downgrade(&inner);
         inner.use_today.connect_clicked(move |_| {
-            if let Some(inner) = weak.upgrade()
-                && let Sel::Day(day) = inner.state.borrow().day
-            {
+            let Some(inner) = weak.upgrade() else { return };
+            // Copy the day out first: a borrow in the `if let` would last through flush().
+            let day = inner.state.borrow().day;
+            if let Sel::Day(day) = day {
                 inner.flush();
                 (inner.act)(Action::PlanUseDay(day));
             }
