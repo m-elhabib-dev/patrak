@@ -1,5 +1,6 @@
 use crate::config::{self, Config, Paths};
-use crate::db::{self, Item, Kind};
+use crate::db::{self, Item, Kind, PartialWatch};
+use crate::download;
 use crate::library;
 use crate::progress::fmt_duration;
 use crate::projects;
@@ -15,6 +16,10 @@ use std::path::{Path, PathBuf};
 const MAX_PAGES_PER_SESSION: i64 = 100;
 
 const EVENTS_OFFSET: &str = "events_offset";
+
+/// How long watching a lecture while it downloaded waits for its file, which may never come
+/// if the download is given up.
+const PARTIAL_KEEP_SECS: i64 = 60 * 86400;
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -75,33 +80,34 @@ pub fn sync(conn: &mut Connection, cfg: &Config, paths: &Paths) -> Result<Report
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let (events, new_offset) = mpv_events::read_from(log, offset)?;
+    // Lectures watched while they downloaded are logged by the path their file will have,
+    // without its extension.
+    let lectures: HashMap<PathBuf, i64> = items
+        .values()
+        .filter(|i| i.kind == Kind::Video)
+        .map(|i| (download::lecture_key(&i.path), i.id))
+        .collect();
+    let synced_at = config::now();
+    for w in db::partial_watches(&tx)? {
+        match lectures.get(&w.lecture).and_then(|id| items.get_mut(id)) {
+            Some(item) => {
+                db::delete_partial_watch(&tx, w.id)?;
+                apply_event(&tx, cfg, item, &w.into(), &mut report)?;
+            }
+            None if synced_at - w.ts > PARTIAL_KEEP_SECS => db::delete_partial_watch(&tx, w.id)?,
+            None => {}
+        }
+    }
     for ev in events {
-        let Some(item) = index.find(&ev.path).and_then(|id| items.get_mut(&id)) else {
-            continue;
+        let id = if ev.partial {
+            lectures.get(Path::new(&ev.path)).copied()
+        } else {
+            index.find(&ev.path)
         };
-        if ev.watched > 0.0 {
-            db::add_daily(&tx, cfg.day_of(ev.ts), item.id, ev.watched, 0)?;
-            db::log_watch(&tx, ev.ts, item.id, ev.watched)?;
-            report.changes.push(format!(
-                "watched  {} {}",
-                fmt_duration(ev.watched),
-                item.title
-            ));
-        }
-        if let (None, Some(d)) = (item.duration, ev.duration) {
-            db::set_duration_if_unknown(&tx, item.id, d)?;
-            item.duration = Some(d);
-        }
-        if let Some(pos) = ev.pos
-            && ev.ts >= item.position_ts
-        {
-            db::set_position(&tx, item.id, pos, ev.ts)?;
-            item.position = pos;
-            item.position_ts = ev.ts;
-        }
-        if ev.eof && !item.is_done() {
-            db::set_completed(&tx, item.id, Some(ev.ts))?;
-            item.completed_at = Some(ev.ts);
+        match id.and_then(|id| items.get_mut(&id)) {
+            Some(item) => apply_event(&tx, cfg, item, &ev, &mut report)?,
+            None if ev.partial => db::save_partial_watch(&tx, &PartialWatch::from(&ev))?,
+            None => {}
         }
     }
     db::meta_set(&tx, EVENTS_OFFSET, &new_offset.to_string())?;
@@ -222,6 +228,69 @@ pub fn set_done(conn: &Connection, id: i64, done: bool) -> Result<()> {
 }
 
 /// Matches paths from mpv or zathura to items, by stored path or canonical path.
+/// Watch time, position and the end of a lecture, from one mpv event.
+fn apply_event(
+    tx: &Connection,
+    cfg: &Config,
+    item: &mut Item,
+    ev: &mpv_events::Event,
+    report: &mut Report,
+) -> Result<()> {
+    if ev.watched > 0.0 {
+        db::add_daily(tx, cfg.day_of(ev.ts), item.id, ev.watched, 0)?;
+        db::log_watch(tx, ev.ts, item.id, ev.watched)?;
+        report.changes.push(format!(
+            "watched  {} {}",
+            fmt_duration(ev.watched),
+            item.title
+        ));
+    }
+    if let (None, Some(d)) = (item.duration, ev.duration) {
+        db::set_duration_if_unknown(tx, item.id, d)?;
+        item.duration = Some(d);
+    }
+    if let Some(pos) = ev.pos
+        && ev.ts >= item.position_ts
+    {
+        db::set_position(tx, item.id, pos, ev.ts)?;
+        item.position = pos;
+        item.position_ts = ev.ts;
+    }
+    // A file still downloading also ends where the download has got to.
+    if ev.eof && !ev.partial && !item.is_done() {
+        db::set_completed(tx, item.id, Some(ev.ts))?;
+        item.completed_at = Some(ev.ts);
+    }
+    Ok(())
+}
+
+impl From<&mpv_events::Event> for PartialWatch {
+    fn from(ev: &mpv_events::Event) -> Self {
+        PartialWatch {
+            id: 0,
+            ts: ev.ts,
+            lecture: PathBuf::from(&ev.path),
+            pos: ev.pos,
+            duration: ev.duration,
+            watched: ev.watched,
+        }
+    }
+}
+
+impl From<PartialWatch> for mpv_events::Event {
+    fn from(w: PartialWatch) -> Self {
+        mpv_events::Event {
+            ts: w.ts,
+            path: w.lecture.to_string_lossy().into_owned(),
+            pos: w.pos,
+            duration: w.duration,
+            watched: w.watched,
+            eof: false,
+            partial: true,
+        }
+    }
+}
+
 struct PathIndex(HashMap<PathBuf, i64>);
 
 impl PathIndex {

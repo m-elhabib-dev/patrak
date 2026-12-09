@@ -4,7 +4,7 @@ use super::{Act, Action, App};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use patrak::config::Paths;
-use patrak::download::{self, Plan, Progress};
+use patrak::download::{self, Partial, Plan, Progress};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -256,6 +256,7 @@ fn run(app: &Rc<App>, plan: Plan, job: Rc<Job>) {
         return ended(app, &job, &plan.title, Some("No output from yt-dlp".into()));
     };
     job.started(&plan, &process);
+    show_downloading(app);
     let reader = gio::DataInputStream::new(&stdout);
     let weak = Rc::downgrade(app);
     let paths = app.paths.clone();
@@ -263,9 +264,27 @@ fn run(app: &Rc<App>, plan: Plan, job: Rc<Job>) {
         let mut tail = VecDeque::new();
         let mut latest = None;
         let mut saved_at = Instant::now();
+        let mut partial = Partial::default();
         while let Ok(Some(line)) = reader.read_line_utf8_future(glib::Priority::DEFAULT).await {
             if let Some(progress) = download::parse_progress(&line) {
                 job.progress(&progress);
+                // yt-dlp finishes one video before starting the next, so the one before is
+                // ready to watch.
+                let previous = latest.as_ref().map(|p: &Progress| p.index);
+                if previous.is_some_and(|i| i != progress.index)
+                    && let Some(app) = weak.upgrade()
+                {
+                    app.schedule_refresh();
+                }
+                // Only a course lists the lecture being downloaded.
+                let before = partial.clone();
+                partial.update(&progress);
+                if plan.source.is_some()
+                    && partial.looks_different(&before)
+                    && let Some(app) = weak.upgrade()
+                {
+                    app.courses.set_partial(&plan.dir, partial.clone());
+                }
                 if saved_at.elapsed() >= SAVE_PROGRESS_EVERY {
                     save_progress(&paths, &plan, &progress);
                     saved_at = Instant::now();
@@ -330,7 +349,13 @@ fn ended(app: &Rc<App>, job: &Rc<Job>, title: &str, failure: Option<String>) {
     app.downloads.end(job);
     app.downloads.reload_history(&app.paths);
     app.toast(&toast);
+    show_downloading(app);
     app.refresh();
+}
+
+/// Lets the Courses page list the courses being downloaded, even before their first lecture.
+fn show_downloading(app: &App) {
+    app.courses.set_downloading(app.downloads.course_dirs());
 }
 
 /// The Downloads page: what's in progress or can be resumed, and the history. The header button
@@ -527,6 +552,15 @@ impl Downloads {
             .borrow()
             .iter()
             .any(|j| j.working.get() && j.dir.borrow().as_deref() == Some(dir))
+    }
+
+    /// The course folders being downloaded into.
+    fn course_dirs(&self) -> Vec<PathBuf> {
+        let jobs = self.jobs.borrow();
+        jobs.iter()
+            .filter(|j| j.working.get())
+            .filter_map(|j| j.dir.borrow().clone())
+            .collect()
     }
 
     /// How many yt-dlp processes are running.
@@ -830,7 +864,12 @@ impl Job {
         self.status.set_label(&total);
 
         self.file.set_visible(true);
-        self.file_title.set_label(&isolate(&p.title));
+        let title = isolate(&p.title);
+        self.file_title.set_label(&if p.has_video {
+            title
+        } else {
+            format!("{title}  ·  sound")
+        });
         match p.fraction {
             Some(f) => self.file_bar.set_fraction(f),
             None => self.file_bar.pulse(),

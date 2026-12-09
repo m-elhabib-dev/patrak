@@ -40,6 +40,8 @@ pub enum Action {
         course_key: String,
         start: usize,
     },
+    /// Play the lecture being downloaded into a course folder, before it's all there.
+    PlayDownloading(PathBuf),
     /// Play one video from a given second (used for chapters).
     PlayAt {
         item_id: i64,
@@ -396,6 +398,9 @@ impl App {
             app.stack.set_visible_child_name(page);
         }
         app.install_actions(gtk_app);
+        if let Err(e) = setup::update_mpv_script() {
+            eprintln!("updating the mpv script: {e:#}");
+        }
         app.update_banner();
         app.watch_sources();
         download_dialog::restore(&app);
@@ -496,7 +501,27 @@ impl App {
         match action {
             Action::Play { course_key, start } => {
                 if let Some(course) = snap.courses.iter().find(|c| c.key == course_key) {
-                    self.spawn(launch::play_args(course, start));
+                    let resume = course
+                        .lectures
+                        .get(start)
+                        .and_then(|l| launch::resume_from(&self.cfg.borrow(), l));
+                    self.spawn(launch::play_args(course, start, resume));
+                }
+            }
+            Action::PlayDownloading(dir) => {
+                let Some(partial) = self.courses.partial(&dir) else {
+                    return;
+                };
+                // Where watching it got to last time.
+                let start = partial.lecture().and_then(|lecture| {
+                    db::open(&self.paths.db())
+                        .and_then(|conn| db::partial_position(&conn, &lecture))
+                        .ok()
+                        .flatten()
+                });
+                match launch::play_partial_args(&partial, start) {
+                    Some(args) => self.spawn(args),
+                    None => self.toast("Not enough of it is downloaded yet"),
                 }
             }
             Action::PlayAt { item_id, secs } => {
@@ -804,6 +829,8 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| now - s.checked_at.unwrap_or(0) > SOURCE_CHECK_EVERY)
             })
+            // Until the download is over, what it hasn't fetched yet only looks new.
+            .filter(|c| !self.downloads.busy(&c.dir))
             .map(|c| c.dir.clone())
             .collect();
         if !stale.is_empty() {

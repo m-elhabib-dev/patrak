@@ -174,6 +174,48 @@ fn first_sync_records_a_baseline_then_counts_new_progress() {
 }
 
 #[test]
+fn watching_a_lecture_while_it_downloads_counts_once_its_file_is_there() {
+    let mut fx = Fixture::new(true);
+    fx.sync();
+    let now = chrono::Utc::now().timestamp();
+    // Logged by the path the lecture's file will have, without its extension. Playback
+    // catching up with the download ends the file early, which isn't finishing it.
+    let lecture = fx.video("04 Macros");
+    fx.event(serde_json::json!({"ts": now, "path": lecture, "partial": true, "pos": 240.0, "duration": 600.0, "watched": 240.0, "eof": true}));
+    fx.sync();
+    assert_eq!(fx.snapshot().studied_today().minutes, 0.0);
+    let held = db::partial_position(&fx.conn, &lecture).unwrap();
+    assert_eq!(held, Some(240.0));
+
+    // yt-dlp's parts aren't the lecture; the finished file is.
+    fs::write(fx.video("04 Macros.f137.mp4.part"), b"growing").unwrap();
+    fx.sync();
+    assert_eq!(fx.snapshot().courses[0].lectures.len(), 3);
+    fs::remove_file(fx.video("04 Macros.f137.mp4.part")).unwrap();
+    fs::write(fx.video("04 Macros.mp4"), b"not really media").unwrap();
+    fx.sync();
+    let snap = fx.snapshot();
+    assert_eq!(snap.studied_today().minutes, 4.0);
+    let macros = &snap.courses[0].lectures[3];
+    assert_eq!(
+        (macros.title.as_str(), macros.position),
+        ("04 Macros", 240.0)
+    );
+    assert!(!macros.is_done());
+    assert_eq!(db::partial_position(&fx.conn, &lecture).unwrap(), None);
+
+    // mpv has no resume file for it, so patrak starts it where it was left.
+    let course = &snap.courses[0];
+    assert_eq!(patrak::launch::resume_from(&fx.cfg, macros), Some(240.0));
+    fx.resume(&macros.path, 240.0, SystemTime::now());
+    assert_eq!(patrak::launch::resume_from(&fx.cfg, macros), None);
+    assert_eq!(
+        patrak::launch::resume_from(&fx.cfg, &course.lectures[0]),
+        None
+    );
+}
+
+#[test]
 fn without_the_script_watch_later_moves_count_as_watch_time() {
     let mut fx = Fixture::new(false);
     let video = fx.video("03 Traits.mp4");
@@ -210,9 +252,20 @@ fn deleted_files_keep_their_progress_but_cannot_be_played() {
     assert!(!course.missing);
     // Only the lecture still on disk can be next, and only it goes to mpv.
     assert_eq!(course.next_lecture().unwrap().title, "02 Ownership");
-    let args = patrak::launch::play_args(course, 1);
+    let args = patrak::launch::play_args(course, 1, None);
     assert_eq!(args.len(), 3);
     assert_eq!(args[1], "--playlist-start=0");
+    // A position only patrak knows applies to that lecture alone.
+    let args = patrak::launch::play_args(course, 1, Some(90.0));
+    assert_eq!(
+        args[2..],
+        [
+            "--{",
+            "--start=90.0",
+            &course.lectures[1].path.to_string_lossy(),
+            "--}"
+        ]
+    );
 
     // The whole course gone: still listed, nothing to continue.
     fs::remove_dir_all(fx.root.join("Videos/Rust")).unwrap();

@@ -19,6 +19,10 @@ pub struct Event {
     /// The file played to its end.
     #[serde(default)]
     pub eof: bool,
+    /// A lecture watched while it was downloading: `path` is the path its file will have,
+    /// without the extension.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// Reads the complete lines after byte `offset` and returns them with the new offset.

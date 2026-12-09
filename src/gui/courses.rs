@@ -1,5 +1,6 @@
 use super::widgets::{
-    clear, done_check, icon_button, label, page, pill_button, progress, row, section,
+    clear, done_check, icon_button, label, page, pill_button, placeholder_row, progress, row,
+    section,
 };
 use super::{Act, Action};
 use adw::prelude::*;
@@ -7,9 +8,11 @@ use chrono::{Datelike, NaiveDate};
 use gtk::glib;
 use gtk::pango;
 use patrak::config;
-use patrak::download::Source;
+use patrak::download::{self, PLAYABLE_AT, Partial, Source};
 use patrak::progress::{Course, PlanStatus, Snapshot, fmt_clock, fmt_duration, item_status};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub struct CoursesPage {
@@ -28,6 +31,15 @@ struct Inner {
     keys: RefCell<Vec<String>>,
     selected: RefCell<Option<String>>,
     snapshot: RefCell<Option<Rc<Snapshot>>>,
+    /// Course folders being downloaded into.
+    downloading: RefCell<Vec<PathBuf>>,
+    /// Folders being downloaded into that have no lectures yet, listed so the course shows
+    /// from the start of its download.
+    awaiting: RefCell<Vec<Course>>,
+    /// The lecture being downloaded into each course folder, which can be watched early.
+    partials: RefCell<HashMap<PathBuf, Partial>>,
+    /// The row showing the selected course's lecture being downloaded, to update in place.
+    partial_row: RefCell<Option<PartialRow>>,
     rebuilding: Cell<bool>,
     act: Act,
 }
@@ -73,6 +85,10 @@ impl CoursesPage {
             keys: RefCell::new(Vec::new()),
             selected: RefCell::new(None),
             snapshot: RefCell::new(None),
+            downloading: RefCell::new(Vec::new()),
+            awaiting: RefCell::new(Vec::new()),
+            partials: RefCell::new(HashMap::new()),
+            partial_row: RefCell::new(None),
             rebuilding: Cell::new(false),
             act,
         });
@@ -103,16 +119,89 @@ impl CoursesPage {
         *self.inner.snapshot.borrow_mut() = Some(snap.clone());
         self.inner.rebuild(snap);
     }
+
+    /// Marks the course folders being downloaded into, listing the ones with no lectures yet.
+    pub fn set_downloading(&self, dirs: Vec<PathBuf>) {
+        if *self.inner.downloading.borrow() == dirs {
+            return;
+        }
+        self.inner
+            .partials
+            .borrow_mut()
+            .retain(|dir, _| dirs.contains(dir));
+        *self.inner.downloading.borrow_mut() = dirs;
+        let snap = self.inner.snapshot.borrow().clone();
+        if let Some(snap) = snap {
+            self.inner.rebuild(&snap);
+        }
+    }
+
+    /// Shows how far the lecture being downloaded into `dir` has got.
+    pub fn set_partial(&self, dir: &Path, partial: Partial) {
+        let inner = &self.inner;
+        inner
+            .partials
+            .borrow_mut()
+            .insert(dir.to_path_buf(), partial.clone());
+        let shown = inner.partial_row.borrow().as_ref().is_some_and(|r| {
+            r.dir == dir
+                && r.partial.index == partial.index
+                && r.partial.title == partial.title
+                && r.partial.playable() == partial.playable()
+                && r.partial.downloading() == partial.downloading()
+        });
+        if shown {
+            if let Some(r) = inner.partial_row.borrow_mut().as_mut() {
+                r.row.set_subtitle(&partial_status(&partial));
+                r.partial = partial;
+            }
+        } else if inner.selected.borrow().as_deref().map(Path::new) == Some(dir) {
+            inner.show_selected();
+        }
+    }
+
+    /// The lecture being downloaded into `dir`, if it's far enough along to watch.
+    pub fn partial(&self, dir: &Path) -> Option<Partial> {
+        self.inner
+            .partials
+            .borrow()
+            .get(dir)
+            .filter(|p| p.playable())
+            .cloned()
+    }
+}
+
+struct PartialRow {
+    dir: PathBuf,
+    partial: Partial,
+    row: adw::ActionRow,
 }
 
 impl Inner {
     fn rebuild(&self, snap: &Snapshot) {
         self.rebuilding.set(true);
         self.list.remove_all();
-        let keys: Vec<String> = snap.courses.iter().map(|c| c.key.clone()).collect();
-        for course in &snap.courses {
-            self.list.append(&sidebar_row(course));
+        let awaiting: Vec<Course> = self
+            .downloading
+            .borrow()
+            .iter()
+            .filter(|dir| !snap.courses.iter().any(|c| Path::new(&c.key) == *dir))
+            .map(|dir| Course::awaiting(dir))
+            .collect();
+        // With the unfinished courses, ahead of the finished ones.
+        let split = snap
+            .courses
+            .iter()
+            .position(Course::is_finished)
+            .unwrap_or(snap.courses.len());
+        let (unfinished, finished) = snap.courses.split_at(split);
+        let listed: Vec<&Course> = unfinished.iter().chain(&awaiting).chain(finished).collect();
+        let keys: Vec<String> = listed.iter().map(|c| c.key.clone()).collect();
+        for course in listed {
+            self.list
+                .append(&sidebar_row(course, self.is_downloading(course)));
         }
+        *self.awaiting.borrow_mut() = awaiting;
 
         // Keep the selection across refreshes; default to the course being studied.
         let selected = self
@@ -120,11 +209,8 @@ impl Inner {
             .borrow()
             .clone()
             .filter(|k| keys.contains(k))
-            .or_else(|| {
-                snap.current_course()
-                    .or(snap.courses.first())
-                    .map(|c| c.key.clone())
-            });
+            .or_else(|| snap.current_course().map(|c| c.key.clone()))
+            .or_else(|| keys.first().cloned());
         if let Some(i) = selected
             .as_ref()
             .and_then(|k| keys.iter().position(|x| x == k))
@@ -138,11 +224,19 @@ impl Inner {
         self.show_selected();
     }
 
+    fn is_downloading(&self, course: &Course) -> bool {
+        let key = Path::new(&course.key);
+        self.downloading.borrow().iter().any(|d| d == key)
+    }
+
     fn show_selected(&self) {
         let snap = self.snapshot.borrow().clone();
-        let course = snap.as_ref().and_then(|s| {
-            let key = self.selected.borrow().clone()?;
-            s.courses.iter().find(|c| c.key == key)
+        let awaiting = self.awaiting.borrow();
+        let key = self.selected.borrow().clone();
+        let course = key.and_then(|key| {
+            snap.as_ref()
+                .and_then(|s| s.courses.iter().find(|c| c.key == key))
+                .or_else(|| awaiting.iter().find(|c| c.key == key))
         });
         let Some(course) = course else {
             self.stack.set_visible_child(&self.empty);
@@ -161,10 +255,12 @@ impl Inner {
     fn render(&self, course: &Course, today: NaiveDate) {
         let act = &self.act;
         clear(&self.content);
+        self.partial_row.take();
 
         let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
         header.append(&label(&course.name, &["title-1"]));
-        header.append(&label(&summary(course), &["dim-label"]));
+        let downloading = self.is_downloading(course);
+        header.append(&label(&summary(course, downloading), &["dim-label"]));
         header.append(&progress(course.fraction, -1));
         if let Some(start) = course.next {
             let key = course.key.clone();
@@ -186,7 +282,7 @@ impl Inner {
         let (plan_box, plan_list) = section("Plan");
         plan_list.append(&deadline_row(course, today, act));
         if let Some(source) = &course.source {
-            plan_list.append(&source_row(course, source, act));
+            plan_list.append(&source_row(course, source, downloading, act));
         }
         self.content.append(&plan_box);
 
@@ -232,6 +328,49 @@ impl Inner {
             r.add_suffix(&done_check(id, lecture.is_done(), act));
             list.append(&r);
         }
+        let dir = PathBuf::from(&course.key);
+        let partial = self.partials.borrow().get(&dir).cloned().filter(|p| {
+            // Until yt-dlp has put it together and it's listed above.
+            p.downloading()
+                && !course
+                    .lectures
+                    .iter()
+                    .any(|l| Some(download::lecture_key(&l.path)) == p.lecture())
+        });
+        if let Some(partial) = partial {
+            let r = row(&partial.title, &partial_status(&partial));
+            let number = label(
+                &(course.lectures.len() + 1).to_string(),
+                &["dim-label", "numeric"],
+            );
+            number.set_width_chars(3);
+            number.set_xalign(1.0);
+            r.add_prefix(&number);
+            let play_dir = dir.clone();
+            let play = icon_button(
+                "media-playback-start-symbolic",
+                "Watch while it downloads",
+                act,
+                move || Action::PlayDownloading(play_dir.clone()),
+            );
+            play.set_sensitive(partial.playable());
+            if partial.playable() {
+                r.add_css_class("accent");
+            }
+            r.add_suffix(&play);
+            list.append(&r);
+            *self.partial_row.borrow_mut() = Some(PartialRow {
+                dir,
+                partial,
+                row: r,
+            });
+        } else if course.lectures.is_empty() {
+            list.append(&placeholder_row(if downloading {
+                "Lectures show up here as each one finishes downloading."
+            } else {
+                "No lectures yet."
+            }));
+        }
         self.content.append(&lectures_box);
 
         if let [lecture] = course.lectures.as_slice()
@@ -265,7 +404,15 @@ impl Inner {
     }
 }
 
-fn summary(course: &Course) -> String {
+fn summary(course: &Course, downloading: bool) -> String {
+    if course.lectures.is_empty() {
+        return if downloading {
+            "Downloading…"
+        } else {
+            "No lectures yet"
+        }
+        .into();
+    }
     let mut parts = vec![format!(
         "{}/{} lectures",
         course.done,
@@ -292,6 +439,9 @@ fn summary(course: &Course) -> String {
         .filter(|&n| n > 0)
     {
         parts.push(format!("{n} new"));
+    }
+    if downloading {
+        parts.push("downloading".into());
     }
     parts.join("  ·  ")
 }
@@ -365,7 +515,7 @@ fn deadline_row(course: &Course, today: NaiveDate, act: &Act) -> adw::ActionRow 
 }
 
 /// Where a downloaded course comes from, with buttons to check and fetch new episodes.
-fn source_row(course: &Course, source: &Source, act: &Act) -> adw::ActionRow {
+fn source_row(course: &Course, source: &Source, downloading: bool, act: &Act) -> adw::ActionRow {
     let checked = source
         .checked_at
         .map(|t| format!("checked {}", ago(config::now() - t)))
@@ -398,9 +548,25 @@ fn source_row(course: &Course, source: &Source, act: &Act) -> adw::ActionRow {
     let download = pill_button("Download New", act, move || {
         Action::UpdateCourse(dir.clone())
     });
-    download.set_sensitive(!source.new_titles.is_empty() || source.checked_at.is_none());
+    download.set_sensitive(
+        !downloading && (!source.new_titles.is_empty() || source.checked_at.is_none()),
+    );
     r.add_suffix(&download);
     r
+}
+
+/// "Downloading · 23% · you can watch it now"
+fn partial_status(p: &Partial) -> String {
+    let percent = |f: f64| format!("{:.0}%", (f * 100.0).floor());
+    if !p.has_sound() {
+        return "Downloading its sound first".into();
+    }
+    let watch = if p.playable() {
+        "you can watch it now".to_owned()
+    } else {
+        format!("you can watch it at {}", percent(PLAYABLE_AT))
+    };
+    format!("Downloading  ·  {}  ·  {watch}", percent(p.fraction))
 }
 
 fn ago(secs: i64) -> String {
@@ -412,7 +578,7 @@ fn ago(secs: i64) -> String {
     }
 }
 
-fn sidebar_row(course: &Course) -> gtk::ListBoxRow {
+fn sidebar_row(course: &Course, downloading: bool) -> gtk::ListBoxRow {
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
@@ -427,7 +593,7 @@ fn sidebar_row(course: &Course) -> gtk::ListBoxRow {
         .build();
     name.add_css_class("heading");
     let meta = gtk::Label::builder()
-        .label(summary(course))
+        .label(summary(course, downloading))
         .xalign(0.0)
         .ellipsize(pango::EllipsizeMode::End)
         .build();

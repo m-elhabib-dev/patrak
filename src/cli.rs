@@ -496,7 +496,8 @@ pub fn play(query: Option<String>) -> Result<()> {
         course.lectures[start].title
     );
     println!("▶ {} — {}", course.name, course.lectures[start].title);
-    run(launch::play_args(course, start))?;
+    let resume = launch::resume_from(&session.cfg, &course.lectures[start]);
+    run(launch::play_args(course, start, resume))?;
     after_launch(&mut session)
 }
 

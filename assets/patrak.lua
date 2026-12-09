@@ -8,7 +8,7 @@ local log_path = data_home .. "/patrak/mpv-events.jsonl"
 
 local FLUSH_EVERY = 60 -- seconds of playback between log lines
 
-local current = nil -- { path, duration, pos, watched }
+local current = nil -- { path, partial, duration, pos, watched }
 local last_tick = nil
 
 local function absolute(path)
@@ -22,6 +22,19 @@ local function absolute(path)
     return utils.join_path(utils.getcwd(), path)
 end
 
+-- A lecture still being downloaded plays from its growing part file; patrak passes the lecture's
+-- path without its extension, which the finished file will have.
+local function tracked()
+    local path = absolute(mp.get_property("path"))
+    if path then
+        return path, nil
+    end
+    local lecture = mp.get_opt("patrak-track")
+    if lecture and lecture ~= "" then
+        return lecture, true
+    end
+end
+
 local function emit(eof)
     if not current then
         return
@@ -33,18 +46,26 @@ local function emit(eof)
     f:write(utils.format_json({
         ts = os.time(),
         path = current.path,
+        partial = current.partial,
         pos = current.pos,
         duration = current.duration,
         watched = current.watched,
-        eof = eof,
+        -- A growing file also ends when playback catches up with the download.
+        eof = eof and not current.partial,
     }) .. "\n")
     f:close()
     current.watched = 0
 end
 
 mp.register_event("file-loaded", function()
-    local path = absolute(mp.get_property("path"))
-    current = path and { path = path, duration = mp.get_property_number("duration"), pos = 0, watched = 0 } or nil
+    local path, partial = tracked()
+    current = path and {
+        path = path,
+        partial = partial,
+        duration = mp.get_property_number("duration"),
+        pos = 0,
+        watched = 0,
+    } or nil
     last_tick = mp.get_time()
 end)
 

@@ -120,6 +120,31 @@ impl Course {
         Some(parts.join("  ·  "))
     }
 
+    /// A course folder with no lectures yet, such as one whose download has just started.
+    pub fn awaiting(dir: &Path) -> Course {
+        Course {
+            key: dir.to_string_lossy().into_owned(),
+            name: dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            dir: dir.to_path_buf(),
+            lectures: Vec::new(),
+            done: 0,
+            total_secs: 0.0,
+            remaining_secs: 0.0,
+            fraction: 0.0,
+            last_active: 0,
+            next: None,
+            eta: None,
+            pace: 0.0,
+            today_secs: 0.0,
+            deadline: None,
+            missing: false,
+            source: Source::load(dir),
+        }
+    }
+
     pub fn next_lecture(&self) -> Option<&Item> {
         self.next.map(|i| &self.lectures[i])
     }

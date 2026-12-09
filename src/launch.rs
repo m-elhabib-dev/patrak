@@ -1,29 +1,80 @@
 //! Commands for opening lectures and books, shared by the CLI and the GUI.
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::db::Item;
+use crate::download::Partial;
 use crate::library::NOTES_DIR;
 use crate::progress::{Course, fmt_clock};
+use crate::sources::watch_later;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// `mpv` with the whole course as a playlist, starting at lecture `start`, so mpv moves on to the
-/// next lecture by itself. mpv resumes the first file from its saved position. Lectures whose
-/// file is gone are left out.
-pub fn play_args(course: &Course, start: usize) -> Vec<OsString> {
+/// next lecture by itself. mpv resumes the first file from its saved position, or from `resume`
+/// seconds when given (see [`resume_from`]). Lectures whose file is gone are left out.
+pub fn play_args(course: &Course, start: usize, resume: Option<f64>) -> Vec<OsString> {
+    let first = course.lectures.get(start).map(|l| l.id);
     let start = course.lectures[..start.min(course.lectures.len())]
         .iter()
         .filter(|l| !l.missing)
         .count();
     let mut args: Vec<OsString> = vec!["mpv".into(), format!("--playlist-start={start}").into()];
-    args.extend(
-        course
-            .lectures
-            .iter()
-            .filter(|l| !l.missing)
-            .map(|l| l.path.clone().into_os_string()),
-    );
+    for lecture in course.lectures.iter().filter(|l| !l.missing) {
+        match resume.filter(|_| Some(lecture.id) == first) {
+            // Options between --{ and --} apply to that file only.
+            Some(secs) => args.extend([
+                "--{".into(),
+                format!("--start={secs:.1}").into(),
+                lecture.path.clone().into_os_string(),
+                "--}".into(),
+            ]),
+            None => args.push(lecture.path.clone().into_os_string()),
+        }
+    }
     args
+}
+
+/// Where to start a lecture that patrak knows a position for but mpv doesn't, such as one
+/// first watched while it was downloading.
+pub fn resume_from(cfg: &Config, lecture: &Item) -> Option<f64> {
+    let wl_dir = config::expand(&cfg.mpv_watch_later_dir);
+    (lecture.position > 0.0
+        && !lecture.is_done()
+        && watch_later::lookup(&wl_dir, &lecture.path).is_none())
+    .then_some(lecture.position)
+}
+
+/// `mpv` playing a lecture that is still downloading, from `start` seconds. mpv keeps reading
+/// the video file as it grows, and stays open where it has got to rather than closing.
+/// `None` if it can't be played yet.
+pub fn play_partial_args(partial: &Partial, start: Option<f64>) -> Option<Vec<OsString>> {
+    if !partial.playable() {
+        return None;
+    }
+    let video = partial.video.as_ref()?;
+    let lecture = partial.lecture()?;
+    let mut args: Vec<OsString> = vec![
+        "mpv".into(),
+        format!("--force-media-title={}", partial.title).into(),
+        "--keep-open=yes".into(),
+        // The part file goes away once the download is done; patrak keeps the position.
+        "--save-position-on-quit=no".into(),
+        join("--script-opts-append=patrak-track=", lecture.as_os_str()),
+    ];
+    if let Some(secs) = start {
+        args.push(format!("--start={secs:.1}").into());
+    }
+    args.push(join("appending://", video.as_os_str()));
+    if !partial.muxed {
+        args.push(join("--audio-file=", partial.audio.as_ref()?.as_os_str()));
+    }
+    Some(args)
+}
+
+fn join(prefix: &str, rest: &std::ffi::OsStr) -> OsString {
+    let mut s = OsString::from(prefix);
+    s.push(rest);
+    s
 }
 
 /// `zathura` opened at `page`.

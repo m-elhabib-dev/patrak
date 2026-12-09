@@ -278,6 +278,19 @@ UPDATE plan_templates SET days = 127 WHERE is_default;
 ALTER TABLE day_plan_blocks ADD COLUMN resumed_at INTEGER;
 ";
 
+/// Version 11: watching a lecture while it downloads, kept until its file is in the library.
+/// `lecture` is the file's path without its extension (see `download::lecture_key`).
+const SCHEMA_V11: &str = "
+CREATE TABLE partial_watch (
+    id       INTEGER PRIMARY KEY,
+    ts       INTEGER NOT NULL,
+    lecture  TEXT    NOT NULL,
+    pos      REAL,
+    duration REAL,
+    watched  REAL    NOT NULL
+);
+";
+
 /// Version 12: each weekday has its own plan, repeated every week, copied from the template each
 /// weekday used. The templates stay as they were, unused.
 const SCHEMA_V12: &str = "
@@ -386,6 +399,11 @@ fn init(conn: &Connection) -> Result<()> {
     if version < 10 {
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA_V10} PRAGMA user_version = 10; COMMIT;"
+        ))?;
+    }
+    if version < 11 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V11} PRAGMA user_version = 11; COMMIT;"
         ))?;
     }
     if version < 12 {
@@ -678,6 +696,60 @@ pub fn log_watch(conn: &Connection, ts: i64, item_id: i64, seconds: f64) -> Resu
         params![ts, item_id, seconds],
     )?;
     Ok(())
+}
+
+/// Playback of a lecture that was still downloading, waiting for its file to be in the library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartialWatch {
+    pub id: i64,
+    pub ts: i64,
+    pub lecture: PathBuf,
+    pub pos: Option<f64>,
+    pub duration: Option<f64>,
+    pub watched: f64,
+}
+
+pub fn save_partial_watch(conn: &Connection, w: &PartialWatch) -> Result<()> {
+    conn.execute(
+        "INSERT INTO partial_watch (ts, lecture, pos, duration, watched) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![w.ts, w.lecture.to_string_lossy(), w.pos, w.duration, w.watched],
+    )?;
+    Ok(())
+}
+
+/// Oldest first.
+pub fn partial_watches(conn: &Connection) -> Result<Vec<PartialWatch>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ts, lecture, pos, duration, watched FROM partial_watch ORDER BY ts, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PartialWatch {
+            id: r.get(0)?,
+            ts: r.get(1)?,
+            lecture: PathBuf::from(r.get::<_, String>(2)?),
+            pos: r.get(3)?,
+            duration: r.get(4)?,
+            watched: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn delete_partial_watch(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM partial_watch WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Where watching `lecture` while it downloaded got to last.
+pub fn partial_position(conn: &Connection, lecture: &Path) -> Result<Option<f64>> {
+    Ok(conn
+        .query_row(
+            "SELECT pos FROM partial_watch WHERE lecture = ?1 AND pos IS NOT NULL
+             ORDER BY ts DESC, id DESC LIMIT 1",
+            [lecture.to_string_lossy()],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// Records that a book was open during the minute holding `ts`.

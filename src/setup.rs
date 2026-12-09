@@ -58,11 +58,33 @@ pub fn install_mpv_script(paths: &Paths, force: bool) -> Result<Outcome> {
     if let Some(dir) = paths.events_log.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    write(
-        config::config_home().join("mpv/scripts/patrak.lua"),
-        MPV_SCRIPT,
-        force,
-    )
+    let path = mpv_script_path();
+    // An older copy of this script is replaced, so new versions of patrak keep tracking.
+    let ours = std::fs::read_to_string(&path).is_ok_and(|old| is_older_script(&old));
+    write(path, MPV_SCRIPT, force || ours)
+}
+
+fn mpv_script_path() -> PathBuf {
+    config::config_home().join("mpv/scripts/patrak.lua")
+}
+
+/// patrak's own script (known by its first line), from another version.
+fn is_older_script(text: &str) -> bool {
+    let header = MPV_SCRIPT.lines().next().unwrap_or_default();
+    text != MPV_SCRIPT && text.lines().next() == Some(header)
+}
+
+/// Replaces an installed mpv script from an earlier version of patrak. Returns whether it did.
+pub fn update_mpv_script() -> Result<bool> {
+    let path = mpv_script_path();
+    match std::fs::read_to_string(&path) {
+        Ok(old) if is_older_script(&old) => {
+            std::fs::write(&path, MPV_SCRIPT)
+                .with_context(|| format!("writing {}", path.display()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 pub fn install_desktop_entry(force: bool) -> Result<Outcome> {

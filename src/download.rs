@@ -26,8 +26,27 @@ pub const NUMBERED_TEMPLATE: &str = "%(playlist_index)03d - %(title)s.%(ext)s";
 /// File names matching an existing folder downloaded without numbers (yt-download's layout),
 /// so yt-dlp recognises the videos already there.
 pub const TITLE_TEMPLATE: &str = "%(title)s.%(ext)s";
-/// Machine-readable progress lines for the GUI.
-const PROGRESS_TEMPLATE: &str = "download:[patrak] %(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(info.playlist_index)s|%(info.playlist_count)s|%(info.title)s";
+/// Machine-readable progress lines for the GUI: one JSON object, so titles and paths can hold
+/// any character. `info` is the format being fetched, so its codecs tell sound from picture.
+const PROGRESS_TEMPLATE: &str = concat!(
+    "download:[patrak] {",
+    r#""status":%(progress.status|null)j,"#,
+    r#""downloaded":%(progress.downloaded_bytes|null)j,"#,
+    r#""total":%(progress.total_bytes,progress.total_bytes_estimate|null)j,"#,
+    r#""index":%(info.playlist_index|null)j,"#,
+    r#""count":%(info.playlist_count|null)j,"#,
+    r#""vcodec":%(info.vcodec|null)j,"#,
+    r#""acodec":%(info.acodec|null)j,"#,
+    r#""tmp":%(progress.tmpfilename|null)j,"#,
+    r#""file":%(progress.filename|null)j,"#,
+    r#""duration":%(info.duration|null)j,"#,
+    r#""title":%(info.title|null)j}"#,
+);
+/// yt-dlp's usual choice of formats (`bv*+ba/b`), with the sound fetched first: it's small,
+/// and once it's there a lecture can be watched while its video is still coming.
+const AUDIO_FIRST: &str = "ba+bv*/b";
+/// How much of a lecture's video must be on disk before it can be watched while downloading.
+pub const PLAYABLE_AT: f64 = 0.1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
@@ -187,6 +206,9 @@ fn has_files(dir: &Path) -> bool {
 pub fn download_args(cfg: &Config, plan: &Plan, machine_progress: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![cfg.yt_dlp.clone().into()];
     args.extend(cfg.yt_dlp_args.iter().map(OsString::from));
+    if !picks_formats(&cfg.yt_dlp_args) {
+        args.extend(["-f".into(), AUDIO_FIRST.into()]);
+    }
     args.extend([
         "--embed-chapters".into(),
         "-o".into(),
@@ -207,6 +229,16 @@ pub fn download_args(cfg: &Config, plan: &Plan, machine_progress: bool) -> Vec<O
     }
     args.push(plan.url.clone().into());
     args
+}
+
+/// Whether the user's own yt-dlp options choose the formats, which then stay as they are.
+fn picks_formats(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "-f"
+            || a == "--format"
+            || a.starts_with("--format=")
+            || (a.starts_with("-f") && !a.starts_with("--"))
+    })
 }
 
 /// Course folders created by `patrak add`, including ones whose first download failed and
@@ -429,14 +461,35 @@ fn yt_dlp(cfg: &Config, args: &[&str]) -> Result<String> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
-    /// 0..1 for the current video.
+    /// 0..1 for the current file.
     pub fraction: Option<f64>,
-    /// Bytes of the current video fetched so far, and its (estimated) size.
+    /// Bytes of the current file fetched so far, and its (estimated) size.
     pub downloaded: Option<f64>,
     pub total: Option<f64>,
     pub index: Option<usize>,
     pub count: Option<usize>,
     pub title: String,
+    /// The file is all there.
+    #[serde(default)]
+    pub finished: bool,
+    /// What the file holds. A lecture often comes as two files, its sound and its picture,
+    /// joined once both are there.
+    #[serde(default = "yes")]
+    pub has_video: bool,
+    #[serde(default = "yes")]
+    pub has_audio: bool,
+    /// Where the file is being written, and its name once it's all there.
+    #[serde(default)]
+    pub tmp: Option<PathBuf>,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// The lecture's length in seconds.
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Progress {
@@ -450,27 +503,147 @@ impl Progress {
     }
 }
 
+#[derive(Deserialize)]
+struct ProgressLine {
+    status: Option<String>,
+    downloaded: Option<f64>,
+    total: Option<f64>,
+    index: Option<usize>,
+    count: Option<usize>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    tmp: Option<PathBuf>,
+    file: Option<PathBuf>,
+    duration: Option<f64>,
+    title: Option<String>,
+}
+
 pub fn parse_progress(line: &str) -> Option<Progress> {
     let rest = line.trim().strip_prefix("[patrak] ")?;
-    let mut parts = rest.splitn(5, '|');
-    let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f64>().ok());
-    let done = num(parts.next());
-    let total = num(parts.next());
-    let index = num(parts.next()).map(|v| v as usize);
-    let count = num(parts.next()).map(|v| v as usize);
-    let title = parts.next().unwrap_or_default().to_owned();
-    let fraction = match (done, total) {
+    let l: ProgressLine = serde_json::from_str(rest).ok()?;
+    let finished = l.status.as_deref() == Some("finished");
+    // A file found already downloaded reports only its size.
+    let downloaded = if finished {
+        l.downloaded.or(l.total)
+    } else {
+        l.downloaded
+    };
+    let fraction = match (downloaded, l.total) {
+        _ if finished => Some(1.0),
         (Some(d), Some(t)) if t > 0.0 => Some((d / t).clamp(0.0, 1.0)),
         _ => None,
     };
+    // Unknown codecs: a site that doesn't say, whose files hold both.
+    let has = |codec: &Option<String>| codec.as_deref() != Some("none");
     Some(Progress {
         fraction,
-        downloaded: done,
-        total,
-        index,
-        count,
-        title,
+        downloaded,
+        total: l.total,
+        index: l.index,
+        count: l.count,
+        title: l.title.unwrap_or_default(),
+        finished,
+        has_video: has(&l.vcodec),
+        has_audio: has(&l.acodec),
+        tmp: l.tmp,
+        file: l.file,
+        duration: l.duration,
     })
+}
+
+/// The lecture a file belongs to: its path without the extension or yt-dlp's format id, so
+/// `x.f137.mp4.part`, `x.f137.mp4` and the finished `x.mp4` are all `x`.
+pub fn lecture_key(file: &Path) -> PathBuf {
+    let mut key = file.to_path_buf();
+    if key.extension().is_some_and(|e| e == "part") {
+        key.set_extension("");
+    }
+    key.set_extension("");
+    let format_id =
+        |e: &str| e.len() > 1 && e.starts_with('f') && e[1..].bytes().all(|b| b.is_ascii_digit());
+    if key
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(format_id)
+    {
+        key.set_extension("");
+    }
+    key
+}
+
+/// The lecture being downloaded, so it can be watched before it's all there: once its sound is
+/// complete and [`PLAYABLE_AT`] of its video is on disk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Partial {
+    pub index: Option<usize>,
+    pub title: String,
+    /// The lecture's length in seconds.
+    pub duration: Option<f64>,
+    /// How much of the video is on disk, 0..1.
+    pub fraction: f64,
+    /// The video file as it grows. `None` before it starts and once it's complete.
+    pub video: Option<PathBuf>,
+    /// The sound, when it's a file of its own: `None` until it's complete.
+    pub audio: Option<PathBuf>,
+    /// The video file carries the sound too.
+    pub muxed: bool,
+}
+
+impl Partial {
+    pub fn update(&mut self, p: &Progress) {
+        if self.index != p.index || self.title != p.title {
+            *self = Partial {
+                index: p.index,
+                title: p.title.clone(),
+                ..Partial::default()
+            };
+        }
+        self.duration = p.duration.or(self.duration);
+        if !p.has_video {
+            if p.finished {
+                self.audio = p.file.clone();
+            }
+            return;
+        }
+        self.muxed = p.has_audio;
+        if p.finished {
+            // It'll be listed as a lecture once yt-dlp has put it together.
+            self.video = None;
+            self.fraction = 1.0;
+        } else {
+            self.video = p.tmp.clone().or_else(|| p.file.clone());
+            self.fraction = p.fraction.unwrap_or(0.0);
+        }
+    }
+
+    pub fn has_sound(&self) -> bool {
+        self.muxed || self.audio.is_some()
+    }
+
+    /// Still coming, so not listed as a lecture yet.
+    pub fn downloading(&self) -> bool {
+        self.fraction < 1.0
+    }
+
+    pub fn playable(&self) -> bool {
+        self.video.is_some() && self.has_sound() && self.fraction >= PLAYABLE_AT
+    }
+
+    /// See [`lecture_key`].
+    pub fn lecture(&self) -> Option<PathBuf> {
+        self.video.as_deref().map(lecture_key)
+    }
+
+    /// Whether the two would be shown differently: another lecture, whether it can be played,
+    /// or a whole percent more of it.
+    pub fn looks_different(&self, other: &Partial) -> bool {
+        let percent = |p: &Partial| (p.fraction * 100.0).floor() as i64;
+        self.index != other.index
+            || self.title != other.title
+            || self.playable() != other.playable()
+            || self.has_sound() != other.has_sound()
+            || percent(self) != percent(other)
+    }
 }
 
 #[cfg(test)]
@@ -485,18 +658,107 @@ mod tests {
         assert_eq!(new_entries(listing, "").len(), 3);
     }
 
+    fn line(fields: &str) -> String {
+        format!("[patrak] {{{fields}}}")
+    }
+
     #[test]
     fn parses_progress_lines() {
-        let p = parse_progress("[patrak] 512|1024|3|12|Episode 3 | Raft").unwrap();
+        let p = parse_progress(&line(
+            r#""status":"downloading","downloaded":512,"total":1024.0,"index":3,"count":12,"vcodec":"avc1","acodec":"none","tmp":"/v/a|b.f137.mp4.part","file":"/v/a|b.f137.mp4","duration":600,"title":"Episode 3 | \"Raft\"""#,
+        ))
+        .unwrap();
         assert_eq!(p.fraction, Some(0.5));
         assert_eq!((p.downloaded, p.total), (Some(512.0), Some(1024.0)));
         assert_eq!((p.index, p.count), (Some(3), Some(12)));
-        assert_eq!(p.title, "Episode 3 | Raft");
+        assert_eq!(p.title, "Episode 3 | \"Raft\"");
         assert!((p.overall().unwrap() - 2.5 / 12.0).abs() < 1e-9);
+        assert!(p.has_video && !p.has_audio && !p.finished);
+        assert_eq!(p.tmp.as_deref(), Some(Path::new("/v/a|b.f137.mp4.part")));
+        assert_eq!(p.duration, Some(600.0));
 
-        let single = parse_progress("[patrak] 100|NA|NA|NA|Talk").unwrap();
+        let single = parse_progress(&line(
+            r#""status":"downloading","downloaded":100,"total":null,"index":null,"count":null,"vcodec":null,"acodec":null,"tmp":null,"file":null,"duration":null,"title":"Talk""#,
+        ))
+        .unwrap();
         assert_eq!((single.fraction, single.overall()), (None, None));
+        assert!(single.has_video && single.has_audio);
+
+        // Already downloaded: only its size.
+        let done = parse_progress(&line(
+            r#""status":"finished","downloaded":null,"total":2048,"vcodec":"none","acodec":"opus","file":"/v/a.f251.webm","title":"Talk""#,
+        ))
+        .unwrap();
+        assert!(done.finished && !done.has_video);
+        assert_eq!((done.fraction, done.downloaded), (Some(1.0), Some(2048.0)));
+
         assert!(parse_progress("[download] Destination: x.mp4").is_none());
+        assert!(parse_progress("[patrak] 512|1024|3|12|old").is_none());
+    }
+
+    #[test]
+    fn finds_the_lecture_of_a_part() {
+        for file in [
+            "/v/C/001 - Raft 1.5.f137.mp4.part",
+            "/v/C/001 - Raft 1.5.f137.mp4",
+            "/v/C/001 - Raft 1.5.mp4",
+            "/v/C/001 - Raft 1.5.mkv",
+        ] {
+            assert_eq!(
+                lecture_key(Path::new(file)),
+                Path::new("/v/C/001 - Raft 1.5")
+            );
+        }
+        assert_eq!(
+            lecture_key(Path::new("/v/x.final.mp4")),
+            Path::new("/v/x.final")
+        );
+    }
+
+    #[test]
+    fn a_lecture_plays_once_its_sound_and_a_tenth_of_its_video_are_there() {
+        let progress = |fields: &str| parse_progress(&line(fields)).unwrap();
+        let mut partial = Partial::default();
+        partial.update(&progress(
+            r#""status":"downloading","downloaded":10,"total":100,"index":2,"vcodec":"none","acodec":"opus","tmp":"/v/b.f251.webm.part","file":"/v/b.f251.webm","duration":60,"title":"B""#,
+        ));
+        assert!(!partial.has_sound() && !partial.playable());
+        assert_eq!(partial.video, None);
+        partial.update(&progress(
+            r#""status":"finished","downloaded":100,"total":100,"index":2,"vcodec":"none","acodec":"opus","file":"/v/b.f251.webm","title":"B""#,
+        ));
+        assert_eq!(partial.audio.as_deref(), Some(Path::new("/v/b.f251.webm")));
+
+        let before = partial.clone();
+        partial.update(&progress(
+            r#""status":"downloading","downloaded":5,"total":100,"index":2,"vcodec":"av01","acodec":"none","tmp":"/v/b.f396.mp4.part","file":"/v/b.f396.mp4","title":"B""#,
+        ));
+        assert!(partial.looks_different(&before));
+        assert!(partial.has_sound() && !partial.playable());
+        partial.update(&progress(
+            r#""status":"downloading","downloaded":10,"total":100,"index":2,"vcodec":"av01","acodec":"none","tmp":"/v/b.f396.mp4.part","file":"/v/b.f396.mp4","title":"B""#,
+        ));
+        assert!(partial.playable() && partial.downloading());
+        assert_eq!(partial.lecture().as_deref(), Some(Path::new("/v/b")));
+        assert_eq!(partial.duration, Some(60.0));
+
+        let before = partial.clone();
+        partial.update(&progress(
+            r#""status":"downloading","downloaded":10.4,"total":100,"index":2,"vcodec":"av01","acodec":"none","tmp":"/v/b.f396.mp4.part","title":"B""#,
+        ));
+        assert!(!partial.looks_different(&before));
+
+        partial.update(&progress(
+            r#""status":"finished","downloaded":100,"total":100,"index":2,"vcodec":"av01","acodec":"none","file":"/v/b.f396.mp4","title":"B""#,
+        ));
+        assert!(!partial.playable() && !partial.downloading());
+
+        // The next lecture starts over; one file with both plays without waiting for sound.
+        partial.update(&progress(
+            r#""status":"downloading","downloaded":20,"total":100,"index":3,"vcodec":"avc1","acodec":"mp4a","tmp":"/v/c.mp4.part","title":"C""#,
+        ));
+        assert_eq!(partial.audio, None);
+        assert!(partial.playable());
     }
 
     #[test]
@@ -590,7 +852,8 @@ mod tests {
             progress: None,
         };
         let saved = || pending(&paths).pop().and_then(|p| p.progress);
-        let progress = parse_progress("[patrak] 512|1024|NA|NA|Talk").unwrap();
+        let progress =
+            parse_progress(&line(r#""downloaded":512,"total":1024,"title":"Talk""#)).unwrap();
 
         prepare(&paths, &video).unwrap();
         assert_eq!(saved(), None);
@@ -642,6 +905,8 @@ mod tests {
                 "yt-dlp",
                 "-S",
                 "res:720",
+                "-f",
+                "ba+bv*/b",
                 "--embed-chapters",
                 "-o",
                 "/v/Rust/%(playlist_index)03d - %(title)s.%(ext)s",
@@ -651,5 +916,20 @@ mod tests {
             ]
         );
         assert_eq!(sanitize(" AC/DC "), "AC⧸DC");
+
+        // The user's own choice of formats is kept.
+        for own in [
+            &["-f", "18"][..],
+            &["-f18"],
+            &["--format", "b"],
+            &["--format=b"],
+        ] {
+            let cfg = Config {
+                yt_dlp_args: own.iter().map(|a| a.to_string()).collect(),
+                ..Config::default()
+            };
+            let args = download_args(&cfg, &plan, false);
+            assert!(!args.iter().any(|a| a == AUDIO_FIRST), "{own:?}");
+        }
     }
 }
