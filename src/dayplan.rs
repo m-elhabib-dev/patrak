@@ -1027,6 +1027,39 @@ pub fn ensure_day(conn: &Connection, cfg: &Config, date: NaiveDate) -> Result<()
     })
 }
 
+/// Whether `plan` is still `week`'s plan as it was given: the same start and blocks.
+fn follows(plan: &DayPlan, week: &WeekPlan, day_start: NaiveTime) -> bool {
+    plan.start == at(plan.date, on_the_half_hour(week.start), day_start)
+        && plan.blocks.iter().map(|b| &b.block).eq(&week.blocks)
+}
+
+/// Runs `change`, which changes weekdays' plans, and makes `today` follow its weekday's new
+/// plan: when today had none, or still had its weekday's plan as it was. A today changed on its
+/// own keeps its blocks, and so does a today whose weekday's plan is cleared. A block that stays
+/// the same at the same place keeps what happened to it.
+pub fn change_week(
+    conn: &Connection,
+    cfg: &Config,
+    today: NaiveDate,
+    change: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    db::atomically(conn, || {
+        let old = week_plan(conn, today.weekday())?;
+        let followed = match (day_plan(conn, today)?, &old) {
+            (None, _) => true,
+            (Some(plan), Some(old)) => follows(&plan, old, cfg.day_start()),
+            (Some(_), None) => false,
+        };
+        change()?;
+        match week_plan(conn, today.weekday())? {
+            Some(new) if followed => {
+                set_day_blocks(conn, cfg, today, new.start, &new.blocks)
+            }
+            _ => Ok(()),
+        }
+    })
+}
+
 /// Gives `date` the blocks of `day`'s plan, which can be another weekday's. A block that stays the
 /// same at the same place keeps what happened to it.
 pub fn use_weekday(conn: &Connection, cfg: &Config, date: NaiveDate, day: Weekday) -> Result<()> {
@@ -1692,6 +1725,62 @@ mod tests {
         let p = day_plan(&conn, date).unwrap().unwrap();
         assert_eq!(p.blocks[0].started_at, Some(ts(&p, "10:40")));
         assert_eq!(p.blocks[1].block.minutes, 60);
+    }
+
+    #[test]
+    fn today_follows_its_weekday_until_changed_on_its_own() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let cfg = Config::default();
+        // 2026-12-01 is a Tuesday.
+        let today = d("2026-12-01");
+        let blocks = vec![
+            Block::new(Kind::Study, Target::Course("tokio".into()), "", 60),
+            Block::new(Kind::Free, Target::None, "Entertain", 120),
+        ];
+        let save = |start: &str, blocks: &[Block]| {
+            change_week(&conn, &cfg, today, || {
+                save_week_day(&conn, Weekday::Tue, t(start), blocks)
+            })
+            .unwrap();
+        };
+        let today_blocks = || {
+            let p = day_plan(&conn, today).unwrap().unwrap();
+            (clock(p.start), p.blocks)
+        };
+
+        // A today without a plan gets its weekday's.
+        save("10:00", &blocks);
+        assert_eq!(today_blocks().1.len(), 2);
+        // It follows the weekday's changes, and a block that stayed keeps what happened to it.
+        let p = day_plan(&conn, today).unwrap().unwrap();
+        start(&conn, today, 0, ts(&p, "10:40")).unwrap();
+        let mut edited = blocks.clone();
+        edited[1].minutes = 60;
+        save("10:00", &edited);
+        let (_, b) = today_blocks();
+        assert_eq!(b[1].block.minutes, 60);
+        assert_eq!(b[0].started_at, Some(ts(&p, "10:40")));
+        save("08:00", &edited);
+        assert_eq!(today_blocks().0, "08:30");
+        // Another weekday's plan leaves it alone.
+        change_week(&conn, &cfg, today, || {
+            save_week_day(&conn, Weekday::Wed, t("12:00"), &blocks[..1])
+        })
+        .unwrap();
+        assert_eq!(today_blocks().0, "08:30");
+
+        // A today changed on its own keeps its blocks.
+        set_day_blocks(&conn, &cfg, today, t("09:00"), &blocks[..1]).unwrap();
+        save("08:00", &blocks);
+        assert_eq!(today_blocks().1.len(), 1);
+        // Until it takes its weekday's plan again.
+        use_weekday(&conn, &cfg, today, Weekday::Tue).unwrap();
+        save("08:00", &edited);
+        assert_eq!(today_blocks().1[1].block.minutes, 60);
+
+        // Clearing the weekday's plan leaves today its blocks.
+        save("08:00", &[]);
+        assert_eq!(today_blocks().1.len(), 2);
     }
 
     #[test]

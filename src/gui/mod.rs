@@ -16,7 +16,7 @@ mod week;
 mod widgets;
 
 use adw::prelude::*;
-use chrono::{Datelike, NaiveDate, NaiveTime, Weekday};
+use chrono::{NaiveDate, NaiveTime, Weekday};
 use gtk::{gio, glib};
 use patrak::config::{self, Config, Paths};
 use patrak::progress::Snapshot;
@@ -621,12 +621,9 @@ impl App {
             Action::EditTodayPlan => plan_dialog::edit_today(self),
             Action::SaveWeekDay { day, start, blocks } => {
                 self.plan_change("save the plan", move |conn, cfg, today| {
-                    patrak::dayplan::save_week_day(conn, day, start, &blocks)?;
-                    // Today gets its weekday's plan when it has none yet.
-                    if today.weekday() == day {
-                        patrak::dayplan::ensure_day(conn, cfg, today)?;
-                    }
-                    Ok(())
+                    patrak::dayplan::change_week(conn, cfg, today, || {
+                        patrak::dayplan::save_week_day(conn, day, start, &blocks)
+                    })
                 });
             }
             Action::SaveTodayBlocks { start, blocks } => {
@@ -636,11 +633,9 @@ impl App {
             }
             Action::CopyWeekDay { from, to } => {
                 self.plan_change("copy the plan", move |conn, cfg, today| {
-                    patrak::dayplan::copy_week_day(conn, from, &to)?;
-                    if to.contains(&today.weekday()) {
-                        patrak::dayplan::ensure_day(conn, cfg, today)?;
-                    }
-                    Ok(())
+                    patrak::dayplan::change_week(conn, cfg, today, || {
+                        patrak::dayplan::copy_week_day(conn, from, &to)
+                    })
                 });
             }
             Action::SaveTemplate {
@@ -659,11 +654,9 @@ impl App {
             }
             Action::UseTemplateOn { id, days } => {
                 self.plan_change("use the template", move |conn, cfg, today| {
-                    patrak::dayplan::use_template_on(conn, id, &days)?;
-                    if days.contains(&today.weekday()) {
-                        patrak::dayplan::ensure_day(conn, cfg, today)?;
-                    }
-                    Ok(())
+                    patrak::dayplan::change_week(conn, cfg, today, || {
+                        patrak::dayplan::use_template_on(conn, id, &days)
+                    })
                 });
             }
             Action::UseTemplateToday(id) => {

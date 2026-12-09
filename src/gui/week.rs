@@ -1,7 +1,8 @@
 //! The Plan page: today's blocks, the week from Saturday, and the chosen one edited in place.
 //! It opens on today's blocks, the ones the Today page follows, at the block running now; they
 //! change today only. A weekday's plan repeats every week. Changes are saved as they're made.
-//! Days already planned keep their own copy; Use for Today brings today's up to date.
+//! Today follows its weekday's changes until its blocks are changed on their own; other days
+//! already planned keep their own copy. Use for Today brings today's up to date.
 //! Templates are plans kept by name: the shown plan can be saved as one, and one can replace it.
 
 use super::plan_dialog::{Editor, start_row};
