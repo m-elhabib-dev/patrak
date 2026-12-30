@@ -28,7 +28,7 @@ pub fn show(app: &Rc<App>) {
     let threshold = adw::SpinRow::with_range(50.0, 100.0, 1.0);
     threshold.set_title("Lecture counts as done at (%)");
     threshold.set_value((old.complete_threshold * 100.0).round());
-    let day_start = time_row("Day starts at", &old.day_starts_at);
+    let day_start = time_row("Day and first plan block start at", &old.day_starts_at);
     let reminder = time_row("Daily reminder at", &old.reminder_time);
     for w in [
         goal.upcast_ref::<gtk::Widget>(),

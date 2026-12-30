@@ -5,11 +5,11 @@
 //! already planned keep their own copy. Use for Today brings today's up to date.
 //! Templates are plans kept by name: the shown plan can be saved as one, and one can replace it.
 
-use super::plan_dialog::{Editor, start_row};
+use super::plan_dialog::{Editor, today_start};
 use super::widgets::{label, page};
 use super::{Act, Action};
 use adw::prelude::*;
-use chrono::{Datelike, NaiveTime, Timelike, Weekday};
+use chrono::{Datelike, NaiveTime, Weekday};
 use gtk::glib;
 use patrak::dayplan::{self, Block, Template, WEEK, WeekPlan, day_name, full_day_name};
 use patrak::progress::Snapshot;
@@ -61,7 +61,7 @@ struct Inner {
     /// Shown while the day has no blocks: buttons copying a planned day.
     empty: gtk::Box,
     copy_from: gtk::FlowBox,
-    /// The start row and the blocks, made again for each day.
+    /// The blocks, made again for each day.
     body: gtk::Box,
     state: RefCell<State>,
 }
@@ -71,9 +71,21 @@ struct State {
     snap: Option<Rc<Snapshot>>,
     editor: Option<Rc<Editor>>,
     /// The plan shown as last loaded or saved, as it's stored; `None` for no plan.
-    known: Option<(NaiveTime, Vec<Block>)>,
+    known: Option<Vec<Block>>,
     /// The save waiting for edits to settle.
     pending: Option<glib::SourceId>,
+}
+
+impl State {
+    /// Whether the editor shows `day` as stored, or has changes still to save.
+    fn shows(&self, snap: &Snapshot, day: Sel) -> bool {
+        self.day == day
+            && self.editor.as_ref().is_some_and(|editor| {
+                self.pending.is_some()
+                    || (stored_plan(snap, day) == self.known
+                        && plan_start(snap, day) == editor.start())
+            })
+    }
 }
 
 impl WeekPage {
@@ -257,19 +269,13 @@ impl WeekPage {
                 Sel::Day(from) => (inner.act)(Action::CopyWeekDay { from, to }),
                 // Today's blocks become those weekdays' plans.
                 Sel::Today => {
-                    let Some((start, blocks)) = inner
-                        .state
-                        .borrow()
-                        .editor
-                        .as_ref()
-                        .map(|e| (e.start(), e.blocks()))
+                    let Some(blocks) = inner.state.borrow().editor.as_ref().map(|e| e.blocks())
                     else {
                         return;
                     };
                     for day in to {
                         (inner.act)(Action::SaveWeekDay {
                             day,
-                            start,
                             blocks: blocks.clone(),
                         });
                     }
@@ -358,7 +364,7 @@ impl WeekPage {
             }
             tip.push_str(&format!(
                 ": {}",
-                plan.map_or("no plan".to_owned(), WeekPlan::summary)
+                plan.map_or("no plan".to_owned(), |p| p.summary(snap.day_start))
             ));
             b.set_tooltip_text(Some(&tip));
             set_class(b, "today", *day == today);
@@ -370,7 +376,7 @@ impl WeekPage {
         }
         for plan in &snap.week {
             let b = gtk::Button::with_label(&format!("Copy {}", full_day_name(plan.day)));
-            b.set_tooltip_text(Some(&plan.summary()));
+            b.set_tooltip_text(Some(&plan.summary(snap.day_start)));
             let (weak, from) = (Rc::downgrade(inner), plan.day);
             b.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
@@ -388,7 +394,7 @@ impl WeekPage {
         }
         for t in &snap.templates {
             let b = gtk::Button::with_label(&format!("Use {}", t.name));
-            b.set_tooltip_text(Some(&format!("Template  ·  {}", t.summary())));
+            b.set_tooltip_text(Some(&format!("Template  ·  {}", t.summary(snap.day_start))));
             let (weak, id) = (Rc::downgrade(inner), t.id);
             b.connect_clicked(move |_| {
                 if let Some(inner) = weak.upgrade() {
@@ -399,16 +405,13 @@ impl WeekPage {
         }
         inner.update_templates(snap);
 
-        // Made again only when the day's plan was changed elsewhere, not while it's edited here.
-        let (day, stale) = {
+        // Made again only when the day's plan or start was changed elsewhere, not while it's
+        // edited here.
+        let (day, shown) = {
             let state = inner.state.borrow();
-            let stored = stored_plan(snap, state.day);
-            (
-                state.day,
-                state.editor.is_none() || (state.pending.is_none() && stored != state.known),
-            )
+            (state.day, state.shows(snap, state.day))
         };
-        if stale {
+        if !shown {
             inner.load(day);
         } else {
             inner.update_header();
@@ -472,7 +475,7 @@ impl Inner {
         for template in &snap.templates {
             let r = adw::ActionRow::builder()
                 .title(template.name.as_str())
-                .subtitle(template.summary())
+                .subtitle(template.summary(snap.day_start))
                 .use_markup(false)
                 .build();
             let use_it = gtk::Button::builder()
@@ -530,21 +533,15 @@ impl Inner {
     }
 
     fn save_template(&self) {
-        let (start, blocks) = {
-            let state = self.state.borrow();
-            let Some(editor) = &state.editor else { return };
-            (editor.start(), editor.blocks())
+        let Some(blocks) = self.state.borrow().editor.as_ref().map(|e| e.blocks()) else {
+            return;
         };
         let name = self.templates.name.text().trim().to_owned();
         if name.is_empty() || blocks.is_empty() {
             return;
         }
         self.templates.name.set_text("");
-        (self.act)(Action::SaveTemplate {
-            name,
-            start,
-            blocks,
-        });
+        (self.act)(Action::SaveTemplate { name, blocks });
     }
 
     /// The template becomes the shown weekday's plan, or today's blocks.
@@ -577,11 +574,7 @@ impl Inner {
     fn select(self: &Rc<Self>, day: Sel) {
         {
             let state = self.state.borrow();
-            let fresh = state
-                .snap
-                .as_ref()
-                .is_some_and(|s| state.pending.is_some() || stored_plan(s, day) == state.known);
-            if state.day == day && state.editor.is_some() && fresh {
+            if state.snap.as_ref().is_some_and(|s| state.shows(s, day)) {
                 return;
             }
         }
@@ -596,17 +589,8 @@ impl Inner {
             return;
         };
         let known = stored_plan(&snap, day);
-        // A new plan starts when the others do.
-        let start = known
-            .as_ref()
-            .map(|k| k.0)
-            .or_else(|| snap.week.first().map(|p| p.start))
-            .map_or(10, |t| t.hour());
-        let start_row = start_row(start);
-        let group = adw::PreferencesGroup::new();
-        group.add(&start_row);
-        let blocks = known.as_ref().map(|k| k.1.clone()).unwrap_or_default();
-        let editor = Editor::new(&snap, blocks, &start_row);
+        let blocks = known.clone().unwrap_or_default();
+        let editor = Editor::new(&snap, blocks, plan_start(&snap, day));
         let weak = Rc::downgrade(self);
         editor.connect_changed(move || {
             if let Some(inner) = weak.upgrade() {
@@ -616,7 +600,6 @@ impl Inner {
         while let Some(child) = self.body.first_child() {
             self.body.remove(&child);
         }
-        self.body.append(&group);
         self.body.append(&label("Blocks", &["heading"]));
         self.body.append(&editor.widget);
         {
@@ -660,22 +643,22 @@ impl Inner {
     }
 
     fn save(&self) {
-        let (day, start, blocks) = {
+        let (day, blocks) = {
             let state = self.state.borrow();
             let Some(editor) = &state.editor else { return };
-            (state.day, editor.start(), editor.blocks())
+            (state.day, editor.blocks())
         };
         match day {
             Sel::Day(day) => {
                 self.state.borrow_mut().known =
-                    (!blocks.is_empty()).then(|| (start, dayplan::stored(&blocks)));
-                (self.act)(Action::SaveWeekDay { day, start, blocks });
+                    (!blocks.is_empty()).then(|| dayplan::stored(&blocks));
+                (self.act)(Action::SaveWeekDay { day, blocks });
             }
             // Without blocks today would get its weekday's plan again, so it waits for one.
             Sel::Today if blocks.is_empty() => {}
             Sel::Today => {
-                self.state.borrow_mut().known = Some((start, dayplan::stored(&blocks)));
-                (self.act)(Action::SaveTodayBlocks { start, blocks });
+                self.state.borrow_mut().known = Some(dayplan::stored(&blocks));
+                (self.act)(Action::SaveTodayBlocks { blocks });
             }
         }
     }
@@ -700,15 +683,8 @@ impl Inner {
             if let Some(id) = inner.state.borrow_mut().pending.take() {
                 id.remove();
             }
-            let start = inner
-                .state
-                .borrow()
-                .editor
-                .as_ref()
-                .map_or(NaiveTime::MIN, |e| e.start());
             (inner.act)(Action::SaveWeekDay {
                 day,
-                start,
                 blocks: Vec::new(),
             });
         });
@@ -731,10 +707,9 @@ impl Inner {
             state.editor.as_ref().map_or_else(String::new, |editor| {
                 WeekPlan {
                     day: weekday,
-                    start: editor.start(),
                     blocks: blocks.clone(),
                 }
-                .summary()
+                .summary(editor.start())
             })
         };
         match day {
@@ -805,22 +780,26 @@ impl Inner {
     }
 }
 
-/// The plan of `day` as stored: its start and blocks, or `None` without one.
-fn stored_plan(snap: &Snapshot, day: Sel) -> Option<(NaiveTime, Vec<Block>)> {
+/// When the first block of `day` starts.
+fn plan_start(snap: &Snapshot, day: Sel) -> NaiveTime {
+    match day {
+        Sel::Today => today_start(snap),
+        Sel::Day(_) => snap.day_start,
+    }
+}
+
+/// The blocks of `day` as stored, or `None` without a plan.
+fn stored_plan(snap: &Snapshot, day: Sel) -> Option<Vec<Block>> {
     match day {
         Sel::Day(day) => snap
             .week
             .iter()
             .find(|p| p.day == day)
-            .map(|p| (p.start, p.blocks.clone())),
+            .map(|p| p.blocks.clone()),
         Sel::Today => {
             let plan = snap.day_plan.as_ref()?;
-            let first = plan.blocks.first()?;
-            let start = chrono::DateTime::from_timestamp(first.slot.start, 0)?
-                .with_timezone(&chrono::Local)
-                .time();
             let blocks: Vec<Block> = plan.blocks.iter().map(|b| b.day.block.clone()).collect();
-            Some((start, dayplan::stored(&blocks)))
+            Some(dayplan::stored(&blocks))
         }
     }
 }

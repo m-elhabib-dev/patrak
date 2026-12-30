@@ -1,11 +1,11 @@
 //! Editing blocks: a weekday's plan on the Plan page, or today's blocks in a dialog. Each block is
-//! a row of its kind, what it's spent on, an optional name and its length in hours. Blocks start
-//! on the half hour.
+//! a row of its kind, what it's spent on, an optional name and its length in hours. The first
+//! starts with the study day.
 
 use super::App;
 use super::widgets::{dialog_with_header, label};
 use adw::prelude::*;
-use chrono::{NaiveTime, Timelike};
+use chrono::NaiveTime;
 use patrak::dayplan::{self, Block, Kind, Target};
 use patrak::db;
 use patrak::progress::Snapshot;
@@ -64,8 +64,8 @@ pub struct Editor {
     blocks: RefCell<Vec<Block>>,
     options: Vec<(String, Target)>,
     list: gtk::ListBox,
-    /// The first block's hour; blocks start on the half hour.
-    start: adw::ComboRow,
+    /// When the first block starts.
+    start: NaiveTime,
     /// Each row's start time, updated as blocks change.
     times: RefCell<Vec<gtk::Label>>,
     /// Each block's row.
@@ -80,9 +80,8 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// An editor of `blocks`, the first starting at `start`'s hour, which it updates the times
-    /// from. Targets come from `snap`.
-    pub fn new(snap: &Snapshot, blocks: Vec<Block>, start: &adw::ComboRow) -> Rc<Self> {
+    /// An editor of `blocks`, the first starting at `start`. Targets come from `snap`.
+    pub fn new(snap: &Snapshot, blocks: Vec<Block>, start: NaiveTime) -> Rc<Self> {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .build();
@@ -106,7 +105,7 @@ impl Editor {
             options: target_options(snap, &blocks),
             blocks: RefCell::new(blocks),
             list,
-            start: start.clone(),
+            start,
             times: RefCell::new(Vec::new()),
             rows: RefCell::new(Vec::new()),
             now: Cell::new(None),
@@ -121,13 +120,6 @@ impl Editor {
                 ed.add();
             }
         });
-        let weak = Rc::downgrade(&editor);
-        start.connect_selected_notify(move |_| {
-            if let Some(ed) = weak.upgrade() {
-                ed.update_times();
-                ed.changed();
-            }
-        });
         editor
     }
 
@@ -137,7 +129,7 @@ impl Editor {
 
     /// When the first block starts.
     pub fn start(&self) -> NaiveTime {
-        hour_start(self.start.selected())
+        self.start
     }
 
     /// Marks the block running at `now`, or none; it follows as blocks change. Returns its row.
@@ -205,7 +197,7 @@ impl Editor {
         self.mark_now();
         let blocks = self.blocks.borrow();
         let times = self.times.borrow();
-        let mut t = hour_start(self.start.selected());
+        let mut t = self.start;
         let mut hours = 0;
         for (i, b) in blocks.iter().enumerate() {
             if let Some(label) = times.get(i) {
@@ -410,23 +402,13 @@ fn text_factory(max_chars: Option<i32>) -> gtk::SignalListItemFactory {
     factory
 }
 
-/// "First block starts at", with each hour's half past to pick from.
-pub fn start_row(hour: u32) -> adw::ComboRow {
-    let hour_names: Vec<String> = (0..24)
-        .map(|h| hour_start(h).format("%H:%M").to_string())
-        .collect();
-    let hour_names: Vec<&str> = hour_names.iter().map(String::as_str).collect();
-    adw::ComboRow::builder()
-        .title("First block starts at")
-        .subtitle("Blocks start on the half hour")
-        .model(&gtk::StringList::new(&hour_names))
-        .selected(hour.min(23))
-        .build()
-}
-
-/// Half past `hour`: when a plan starting in that hour starts.
-fn hour_start(hour: u32) -> NaiveTime {
-    NaiveTime::from_hms_opt(hour.min(23), dayplan::BLOCK_MINUTE, 0).unwrap_or(NaiveTime::MIN)
+/// When today's first block starts: with the day, unless a block was started before that changed.
+pub fn today_start(snap: &Snapshot) -> NaiveTime {
+    snap.day_plan
+        .as_ref()
+        .and_then(|day| day.blocks.first())
+        .and_then(|b| chrono::DateTime::from_timestamp(b.slot.start, 0))
+        .map_or(snap.day_start, |t| t.with_timezone(&chrono::Local).time())
 }
 
 fn flat_icon(icon: &str, tooltip: &str) -> gtk::Button {
@@ -447,20 +429,9 @@ pub fn edit_today(app: &Rc<App>) {
     let Some(day) = snap.day_plan.as_ref() else {
         return;
     };
-    let start_hour = day
-        .blocks
-        .first()
-        .and_then(|b| chrono::DateTime::from_timestamp(b.slot.start, 0))
-        .map_or(10, |t| t.with_timezone(&chrono::Local).hour());
     let blocks = day.blocks.iter().map(|b| b.day.block.clone()).collect();
 
-    let start = start_row(start_hour);
-    let head = adw::PreferencesGroup::new();
-    head.add(&start);
-    head.set_description(Some(
-        "Changes today only; the Plan page changes every week. A block that stays the same keeps what was done in it.",
-    ));
-    let editor = Editor::new(&snap, blocks, &start);
+    let editor = Editor::new(&snap, blocks, today_start(&snap));
     let error = label("", &["error"]);
     error.set_visible(false);
 
@@ -472,7 +443,10 @@ pub fn edit_today(app: &Rc<App>) {
         .margin_start(24)
         .margin_end(24)
         .build();
-    form.append(&head);
+    form.append(&label(
+        "Changes today only; the Plan page changes every week. A block that stays the same keeps what was done in it.",
+        &["dim-label"],
+    ));
     form.append(&label("Blocks", &["heading"]));
     form.append(&editor.widget);
     form.append(&error);
@@ -493,9 +467,8 @@ pub fn edit_today(app: &Rc<App>) {
     save.connect_clicked(move |_| {
         let Some(app) = weak.upgrade() else { return };
         let cfg = app.cfg.borrow().clone();
-        let result = db::open(&app.paths.db()).and_then(|conn| {
-            dayplan::set_day_blocks(&conn, &cfg, cfg.today(), editor.start(), &editor.blocks())
-        });
+        let result = db::open(&app.paths.db())
+            .and_then(|conn| dayplan::set_day_blocks(&conn, &cfg, cfg.today(), &editor.blocks()));
         match result {
             Ok(()) => {
                 d.close();

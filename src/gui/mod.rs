@@ -16,7 +16,7 @@ mod week;
 mod widgets;
 
 use adw::prelude::*;
-use chrono::{NaiveDate, NaiveTime, Weekday};
+use chrono::{NaiveDate, Weekday};
 use gtk::{gio, glib};
 use patrak::config::{self, Config, Paths};
 use patrak::progress::Snapshot;
@@ -100,12 +100,10 @@ pub enum Action {
     /// Set a weekday's plan for every week; no blocks leave it without one.
     SaveWeekDay {
         day: Weekday,
-        start: NaiveTime,
         blocks: Vec<patrak::dayplan::Block>,
     },
     /// Change today's blocks only, from the Plan page.
     SaveTodayBlocks {
-        start: NaiveTime,
         blocks: Vec<patrak::dayplan::Block>,
     },
     /// Give other weekdays the same plan.
@@ -118,7 +116,6 @@ pub enum Action {
     /// Keep a plan as a template, replacing the one of the same name.
     SaveTemplate {
         name: String,
-        start: NaiveTime,
         blocks: Vec<patrak::dayplan::Block>,
     },
     DeleteTemplate(i64),
@@ -644,16 +641,16 @@ impl App {
                 });
             }
             Action::EditTodayPlan => plan_dialog::edit_today(self),
-            Action::SaveWeekDay { day, start, blocks } => {
+            Action::SaveWeekDay { day, blocks } => {
                 self.plan_change("save the plan", move |conn, cfg, today| {
                     patrak::dayplan::change_week(conn, cfg, today, || {
-                        patrak::dayplan::save_week_day(conn, day, start, &blocks)
+                        patrak::dayplan::save_week_day(conn, day, &blocks)
                     })
                 });
             }
-            Action::SaveTodayBlocks { start, blocks } => {
+            Action::SaveTodayBlocks { blocks } => {
                 self.plan_change("save today’s blocks", move |conn, cfg, today| {
-                    patrak::dayplan::set_day_blocks(conn, cfg, today, start, &blocks)
+                    patrak::dayplan::set_day_blocks(conn, cfg, today, &blocks)
                 });
             }
             Action::CopyWeekDay { from, to } => {
@@ -663,13 +660,9 @@ impl App {
                     })
                 });
             }
-            Action::SaveTemplate {
-                name,
-                start,
-                blocks,
-            } => {
+            Action::SaveTemplate { name, blocks } => {
                 self.plan_change("save the template", move |conn, _, _| {
-                    patrak::dayplan::save_template(conn, &name, start, &blocks)
+                    patrak::dayplan::save_template(conn, &name, &blocks)
                 });
             }
             Action::DeleteTemplate(id) => {

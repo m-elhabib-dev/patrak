@@ -1,5 +1,5 @@
 //! `patrak plan`: today's plan in the terminal, and `patrak bar`: the running block for waybar,
-//! with a notification and a sound when a block's time comes.
+//! with a notification and a sound when a block's time comes and when a break starts or ends.
 
 use crate::cli::{bar, bold, dim, green, session};
 use anyhow::{Context, Result, bail};
@@ -14,9 +14,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
-/// The sound played when a block starts.
+/// The sound played with each notification.
 const SOUND: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
-/// The day and block a notification was last sent for.
+/// The day and block, or break, a notification was last sent for.
 const NOTIFIED: &str = "plan_notified";
 
 #[derive(clap::Subcommand)]
@@ -81,7 +81,7 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
             for day in dayplan::WEEK {
                 let name = format!("{:<9}", dayplan::full_day_name(day));
                 match snap.week.iter().find(|p| p.day == day) {
-                    Some(p) => println!("  {}  {}", bold(&name), dim(&p.summary())),
+                    Some(p) => println!("  {}  {}", bold(&name), dim(&p.summary(cfg.day_start()))),
                     None => println!("  {}  {}", bold(&name), dim("no plan")),
                 }
             }
@@ -90,7 +90,7 @@ pub fn plan(cmd: Option<PlanCmd>) -> Result<()> {
                 let width = snap.templates.iter().map(|t| t.name.chars().count()).max();
                 for t in &snap.templates {
                     let name = format!("{:<1$}", t.name, width.unwrap_or(0));
-                    println!("  {}  {}", bold(&name), dim(&t.summary()));
+                    println!("  {}  {}", bold(&name), dim(&t.summary(cfg.day_start())));
                 }
             }
             return Ok(());
@@ -168,9 +168,10 @@ fn print_plan(snap: &Snapshot, now: i64) {
     }
 }
 
-/// "started 13:44 · 16 min · 30m left · 10 of 60 min on tokio", "12:42–13:30 · 48 min · 48 of 60 min logged", "skipped",
+/// "started 13:44 · 16 min · 30m left · break at 14:25 · 10 of 55 min on tokio",
+/// "12:42–13:30 · 48 min · 43 of 55 min logged", "skipped",
 /// "start now · 14m late". The last part is what the block's bar shows: the minutes that count,
-/// out of its whole time in the timetable.
+/// out of its whole time in the timetable without breaks.
 pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
     let mut parts = Vec::new();
     match b.state {
@@ -195,6 +196,7 @@ pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
             parts.push(format!("{} min", b.ran_minutes()));
             if b.state == State::Running {
                 parts.push(format!("{} left", minutes_text(b.left(now).max(0))));
+                parts.extend(break_text(b, now));
             }
             if b.counts() {
                 parts.extend(counted_text(snap, b));
@@ -204,8 +206,18 @@ pub fn block_detail(snap: &Snapshot, b: &BlockStatus, now: i64) -> String {
     parts.join(" · ")
 }
 
-/// "10 of 120 min on tokio": the minutes that count, out of the block's whole time in the
-/// timetable, as its bar shows.
+/// "break until 14:30" during a running block's break, "break at 14:25" before it.
+pub fn break_text(b: &BlockStatus, now: i64) -> Option<String> {
+    match b.on_break(now) {
+        Some(pause) => Some(format!("break until {}", clock(pause.end))),
+        None => b
+            .next_break(now)
+            .map(|pause| format!("break at {}", clock(pause.start))),
+    }
+}
+
+/// "10 of 110 min on tokio": the minutes that count, out of the block's whole time in the
+/// timetable without breaks, as its bar shows.
 fn counted_text(snap: &Snapshot, b: &BlockStatus) -> Option<String> {
     let target = b.day.target();
     let on = match target {
@@ -234,7 +246,7 @@ fn minutes_text(minutes: i64) -> String {
 
 /// Runs for waybar: prints a JSON line whenever the current block changes or its minutes left
 /// do, syncing every minute so blocks see watch and reading time. Sends a notification with a
-/// sound when a block starts.
+/// sound when a block's time comes and when a break starts or ends.
 pub fn waybar() -> Result<()> {
     let mut session = Session::open()?;
     let mut last_sync: Option<Instant> = None;
@@ -263,7 +275,7 @@ pub fn waybar() -> Result<()> {
             let line = match session.snapshot() {
                 Ok(snap) => {
                     let now = config::now();
-                    if let Err(e) = notify_block_change(&session, &snap) {
+                    if let Err(e) = notify_block_change(&session, &snap, now) {
                         eprintln!("patrak bar: {e:#}");
                     }
                     bar_json(&snap, now)
@@ -305,10 +317,14 @@ fn icon(kind: Kind) -> &'static str {
     }
 }
 
+/// A cup, for breaks.
+const BREAK_ICON: &str = "\u{f0f4}";
+
 const SEP: &str = "<span color='#6c7086'>|</span>";
 
-/// The waybar module's JSON: the running block and its minutes left, the block to start, or
-/// the first block and when it's due; nothing once the plan is over.
+/// The waybar module's JSON: the running block and its minutes left until its next break (or its
+/// end, without one), the break and its minutes left, the block to start, or the first block and
+/// when it's due; nothing once the plan is over.
 fn bar_json(snap: &Snapshot, now: i64) -> String {
     let empty = || serde_json::json!({ "text": "", "class": "none" }).to_string();
     let Some(day) = &snap.day_plan else {
@@ -319,9 +335,18 @@ fn bar_json(snap: &Snapshot, now: i64) -> String {
     }
     let title = |b: &BlockStatus| escape(&snap.block_title(&b.day));
     let (text, class) = match (day.running(), day.due()) {
+        (Some(r), _) if r.on_break(now).is_some() => {
+            let left = r.on_break(now).map_or(0, |b| (b.end - now + 59) / 60);
+            (
+                format!("{BREAK_ICON} break {}", minutes_text(left)),
+                "break",
+            )
+        }
         (Some(r), due) => {
             let kind = r.day.block.kind;
-            let left = r.left(now);
+            let left = r
+                .next_break(now)
+                .map_or(r.left(now), |b| (b.start - now + 59) / 60);
             let mut text = if left >= 0 {
                 format!("{} {} {}", icon(kind), title(r), minutes_text(left))
             } else {
@@ -415,9 +440,10 @@ fn tooltip(snap: &Snapshot, day: &PlanDay, now: i64) -> String {
     lines.join("\n")
 }
 
-/// When a block's time comes, sends a notification with a sound and a Start button; once more
-/// when the plan is over. Never twice for the same block, even across restarts.
-fn notify_block_change(session: &Session, snap: &Snapshot) -> Result<()> {
+/// When a block's time comes, sends a notification with a sound and a Start button; also when the
+/// running block's break starts, when the block goes on after it, and when the plan is over.
+/// Never twice for the same one, even across restarts.
+fn notify_block_change(session: &Session, snap: &Snapshot, now: i64) -> Result<()> {
     let Some(day) = &snap.day_plan else {
         return Ok(());
     };
@@ -444,6 +470,31 @@ fn notify_block_change(session: &Session, snap: &Snapshot) -> Result<()> {
                 format!("Time for {title}"),
                 body,
                 Some((d.ord, title)),
+            )
+        }
+        None if let Some((r, pause)) = day.running().and_then(|r| Some((r, r.on_break(now)?))) => {
+            // The day's next block comes right after a break at the end of this one.
+            let then = match day.blocks.get(r.ord + 1) {
+                _ if pause.end < r.slot.end => format!("Then back to {}", snap.block_title(&r.day)),
+                Some(next) => format!("Then {}", snap.block_title(&next.day)),
+                None => "Then today’s plan is done".to_owned(),
+            };
+            (
+                format!("{}#{}@{}", snap.today, r.ord, pause.start),
+                format!("Break until {}", clock(pause.end)),
+                then,
+                None,
+            )
+        }
+        None if let Some((r, pause)) = day
+            .running()
+            .and_then(|r| Some((r, r.back_from_break(now)?))) =>
+        {
+            (
+                format!("{}#{}@{}", snap.today, r.ord, pause.end),
+                format!("Back to {}", snap.block_title(&r.day)),
+                format!("The break is over; {} left", minutes_text(r.left(now))),
+                None,
             )
         }
         None if day.is_over() && day.blocks.iter().any(|b| b.ran.is_some()) => (

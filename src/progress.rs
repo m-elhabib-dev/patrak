@@ -6,7 +6,7 @@ use crate::habits::{self, HabitStatus};
 use crate::projects::{self, Project, ProjectStatus};
 use crate::review;
 use anyhow::Result;
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use rusqlite::Connection;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -342,6 +342,8 @@ pub struct Snapshot {
     pub projects: Vec<ProjectStatus>,
     /// Today's plan, with each block's times and what was done.
     pub day_plan: Option<PlanDay>,
+    /// When the study day starts, and the first block of each plan with it.
+    pub day_start: NaiveTime,
     /// Each weekday's plan, from Saturday; days without one are left out.
     pub week: Vec<WeekPlan>,
     /// Plans kept by name, by name.
@@ -810,6 +812,7 @@ pub fn build(conn: &Connection, cfg: &Config) -> Result<Snapshot> {
         day_plan,
         week,
         templates,
+        day_start,
         goal_history,
     })
 }

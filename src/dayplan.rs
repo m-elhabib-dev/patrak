@@ -5,11 +5,15 @@
 //! Each day gets its own copy, made from its weekday's plan the first time the day is looked at;
 //! that copy also records what happened to each block, and changing it changes that day only.
 //!
-//! The timetable is fixed: blocks start on the half hour (10:30, 11:30, ...) and their times
-//! never move. Nothing starts by itself, and only the block whose time it is can be started, once.
+//! The timetable is fixed: the first block starts when the study day does (`day_starts_at`), the
+//! others follow it hour by hour, and their times never move once a block of the day was started. Nothing starts by itself, and only the block whose time it is can be started, once.
 //! Starting it ends the one that was running. A block runs until its time is over at the latest,
 //! then stops by itself without starting the next, so starting tokio at 13:44 when the next block
 //! is at 14:30 gives it 46 minutes. A block whose time passed without being started is skipped.
+//!
+//! The last [`BREAK_MINUTES`] of each hour of a study or work block are a break, at a fixed time
+//! too: 55 minutes of work, then 5 off until the hour is over, however late the block started.
+//! Breaks aren't part of the time a block is measured against.
 //!
 //! A study or work block is followed when most of its time was spent on its target: watching the
 //! course, having the book open, committing to the project, or logging it (habits and blocks
@@ -19,7 +23,7 @@
 use crate::config::Config;
 use crate::db;
 use anyhow::{Result, bail};
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::BTreeMap;
 
@@ -27,8 +31,8 @@ use std::collections::BTreeMap;
 pub const FOLLOWED_SHARE: f64 = 0.75;
 /// The share of a day's study and work blocks that must be followed to meet the plan goal.
 pub const GOAL_SHARE: f64 = 0.8;
-/// Blocks start this many minutes past the hour.
-pub const BLOCK_MINUTE: u32 = 30;
+/// Each hour of a study or work block ends with a break this long.
+pub const BREAK_MINUTES: i64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -148,14 +152,9 @@ impl Block {
     }
 }
 
-/// A block's length rounded to whole hours, at least one, so every block starts on the half hour.
+/// A block's length rounded to whole hours, at least one.
 fn whole_hours(minutes: i64) -> i64 {
     ((minutes + 30) / 60).max(1) * 60
-}
-
-/// `time` moved to the half hour of its hour.
-pub fn on_the_half_hour(time: NaiveTime) -> NaiveTime {
-    NaiveTime::from_hms_opt(time.hour(), BLOCK_MINUTE, 0).unwrap_or(time)
 }
 
 /// The week, from Saturday, in the order days are listed in.
@@ -191,8 +190,6 @@ pub fn full_day_name(day: Weekday) -> &'static str {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeekPlan {
     pub day: Weekday,
-    /// When the first block starts, always on the half hour.
-    pub start: NaiveTime,
     pub blocks: Vec<Block>,
 }
 
@@ -201,14 +198,9 @@ impl WeekPlan {
         self.blocks.iter().map(Block::hours).sum()
     }
 
-    /// When the last block ends.
-    pub fn end(&self) -> NaiveTime {
-        self.start + Duration::hours(self.hours())
-    }
-
-    /// "10:30–22:30  ·  12 blocks  ·  12h"
-    pub fn summary(&self) -> String {
-        summary(self.start, &self.blocks)
+    /// "04:00–16:00  ·  12 blocks  ·  12h", for a day starting at 04:00.
+    pub fn summary(&self, day_start: NaiveTime) -> String {
+        summary(day_start, &self.blocks)
     }
 }
 
@@ -217,19 +209,17 @@ impl WeekPlan {
 pub struct Template {
     pub id: i64,
     pub name: String,
-    /// When the first block starts, always on the half hour.
-    pub start: NaiveTime,
     pub blocks: Vec<Block>,
 }
 
 impl Template {
-    /// "04:30–22:30  ·  11 blocks  ·  18h"
-    pub fn summary(&self) -> String {
-        summary(self.start, &self.blocks)
+    /// "04:00–22:00  ·  11 blocks  ·  18h", for a day starting at 04:00.
+    pub fn summary(&self, day_start: NaiveTime) -> String {
+        summary(day_start, &self.blocks)
     }
 }
 
-/// "10:30–22:30  ·  12 blocks  ·  12h"
+/// "04:00–16:00  ·  12 blocks  ·  12h"
 fn summary(start: NaiveTime, blocks: &[Block]) -> String {
     let hours: i64 = blocks.iter().map(Block::hours).sum();
     format!(
@@ -297,9 +287,10 @@ impl DayBlock {
     }
 
     /// The minutes logged once it has run until `end`, for a block logged by hand: those it ran,
-    /// or those already logged if more. A block resumed (in older versions) adds the minutes since
-    /// it was resumed. Measured blocks and free time without a target stay as they are.
-    fn logged_until(&self, end: i64) -> i64 {
+    /// or those already logged if more. Breaks aren't logged. A block resumed (in older versions)
+    /// adds the minutes since it was resumed. Measured blocks and free time without a target stay
+    /// as they are. `slot` is its place in the timetable.
+    fn logged_until(&self, slot: Slot, end: i64) -> i64 {
         let target = self.target();
         let Some(start) = self.started_at else {
             return self.logged;
@@ -307,7 +298,10 @@ impl DayBlock {
         if !target.is_logged() || (*target == Target::None && !self.block.kind.counts()) {
             return self.logged;
         }
-        let minutes = |from: i64| ((end - from).max(0) + 30) / 60;
+        let minutes = |from: i64| {
+            let ran = Slot { start: from, end };
+            (work_seconds(self.block.kind, slot, ran) + 30) / 60
+        };
         match self.resumed_at {
             Some(resumed) => self.logged + minutes(resumed),
             None => self.logged.max(minutes(start)),
@@ -385,6 +379,30 @@ pub fn schedule(plan: &DayPlan) -> Vec<Slot> {
             slot
         })
         .collect()
+}
+
+/// The breaks of a block of `kind` at `slot`: the end of each of its hours. Free time has none.
+pub fn breaks(kind: Kind, slot: Slot) -> impl Iterator<Item = Slot> {
+    let hours = if kind.counts() {
+        (slot.end - slot.start).max(0) / 3600
+    } else {
+        0
+    };
+    (1..=hours).map(move |hour| {
+        let end = slot.start + hour * 3600;
+        Slot {
+            start: end - BREAK_MINUTES * 60,
+            end,
+        }
+    })
+}
+
+/// The seconds of `ran` outside the breaks of a block of `kind` at `slot`.
+fn work_seconds(kind: Kind, slot: Slot, ran: Slot) -> i64 {
+    let off: i64 = breaks(kind, slot)
+        .map(|b| (b.end.min(ran.end) - b.start.max(ran.start)).max(0))
+        .sum();
+    (ran.end - ran.start).max(0) - off
 }
 
 /// What tracked activity there is to measure blocks against.
@@ -498,15 +516,51 @@ pub struct BlockStatus {
 }
 
 impl BlockStatus {
-    /// The minutes it had: from when it started until the next block's time when started late,
-    /// its whole slot when started on time or early.
+    /// The minutes it had, without breaks: from when it started until the next block's time when
+    /// started late, its whole slot when started on time or early.
     pub fn length(&self) -> f64 {
         match self.ran {
-            Some(ran) if ran.start <= self.slot.start => self.slot.minutes(),
-            Some(ran) if ran.start < self.slot.end => (self.slot.end - ran.start) as f64 / 60.0,
+            Some(ran) if ran.start <= self.slot.start => self.planned(),
+            Some(ran) if ran.start < self.slot.end => self.work_minutes(Slot {
+                start: ran.start,
+                end: self.slot.end,
+            }),
             Some(ran) => ran.minutes(),
-            None => self.slot.minutes(),
+            None => self.planned(),
         }
+    }
+
+    /// The minutes of `ran` outside its breaks.
+    fn work_minutes(&self, ran: Slot) -> f64 {
+        work_seconds(self.day.block.kind, self.slot, ran) as f64 / 60.0
+    }
+
+    /// The minutes of its time in the timetable, without breaks.
+    fn planned(&self) -> f64 {
+        self.work_minutes(self.slot)
+    }
+
+    /// The break it's in, while it runs.
+    pub fn on_break(&self, now: i64) -> Option<Slot> {
+        self.breaks().find(|b| b.contains(now))
+    }
+
+    /// Its next break, while it runs.
+    pub fn next_break(&self, now: i64) -> Option<Slot> {
+        self.breaks().find(|b| now < b.start)
+    }
+
+    /// The break it came back from in the last [`BREAK_MINUTES`], while it runs.
+    pub fn back_from_break(&self, now: i64) -> Option<Slot> {
+        let started = self.ran?.start;
+        self.breaks()
+            .find(|b| started < b.end && b.end <= now && now < b.end + BREAK_MINUTES * 60)
+    }
+
+    /// Its breaks while it runs; none otherwise.
+    fn breaks(&self) -> impl Iterator<Item = Slot> {
+        let running = self.state == State::Running;
+        breaks(self.day.block.kind, self.slot).filter(move |_| running)
     }
 
     /// 0 to 1: how much of its time was spent on it.
@@ -518,25 +572,25 @@ impl BlockStatus {
         (self.done / length).clamp(0.0, 1.0)
     }
 
-    /// 0 to 1: how much of its whole time in the timetable was spent on it, however late it was
-    /// started. Being followed is measured from when it started (see [`Self::length`]), so a
+    /// 0 to 1: how much of its whole time in the timetable, without breaks, was spent on it,
+    /// however late it was started. Being followed is measured from when it started (see [`Self::length`]), so a
     /// block can be followed long before this is full.
     pub fn progress(&self) -> f64 {
-        let planned = self.slot.minutes();
+        let planned = self.planned();
         if planned <= 0.0 {
             return 0.0;
         }
         (self.done / planned).clamp(0.0, 1.0)
     }
 
-    /// Whether all of its time in the timetable was spent on it (to the minute).
+    /// Whether all of its time in the timetable but the breaks was spent on it (to the minute).
     pub fn complete(&self) -> bool {
-        self.counts() && self.done >= self.slot.minutes() - 0.5
+        self.counts() && self.done >= self.planned() - 0.5
     }
 
-    /// Whole minutes of its time in the timetable.
+    /// Whole minutes of its time in the timetable, without breaks.
     pub fn planned_minutes(&self) -> i64 {
-        self.slot.minutes().round() as i64
+        self.planned().round() as i64
     }
 
     pub fn followed(&self) -> bool {
@@ -608,12 +662,22 @@ impl PlanDay {
                 // The minutes of a block logged by hand are saved when it ends; until then they
                 // count as they pass.
                 let logged = match ran {
-                    Some(r) if day.ended_at.is_none() => day.logged_until(r.end),
+                    Some(r) if day.ended_at.is_none() => day.logged_until(slot, r.end),
                     _ => day.logged,
                 };
+                // Study during a break makes up for minutes missed before it, but never counts
+                // for more than the time outside the breaks.
+                let done = ran.map_or(0.0, |r| {
+                    let minutes = logs.minutes(day.target(), r, logged);
+                    if day.target().is_logged() {
+                        minutes
+                    } else {
+                        minutes.min(work_seconds(day.block.kind, slot, r) as f64 / 60.0)
+                    }
+                });
                 BlockStatus {
                     ord,
-                    done: ran.map_or(0.0, |r| logs.minutes(day.target(), r, logged)),
+                    done,
                     day: day.clone(),
                     slot,
                     state,
@@ -728,9 +792,9 @@ fn block_params(b: &Block) -> (String, &'static str, String, String, i64) {
 
 /// The weekdays that have a plan, from Saturday.
 pub fn week(conn: &Connection) -> Result<Vec<WeekPlan>> {
-    let mut stmt = conn.prepare("SELECT weekday, start FROM week_plans")?;
-    let heads: Vec<(u8, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let mut stmt = conn.prepare("SELECT weekday FROM week_plans")?;
+    let planned: Vec<u8> = stmt
+        .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut blocks = conn.prepare(&format!(
         "SELECT {BLOCK_COLS} FROM week_plan_blocks WHERE weekday = ?1 ORDER BY ord"
@@ -738,12 +802,11 @@ pub fn week(conn: &Connection) -> Result<Vec<WeekPlan>> {
     let mut out = Vec::new();
     for day in WEEK {
         let n = day.num_days_from_monday() as u8;
-        let Some((_, start)) = heads.iter().find(|h| h.0 == n) else {
+        if !planned.contains(&n) {
             continue;
-        };
+        }
         out.push(WeekPlan {
             day,
-            start: on_the_half_hour(crate::config::parse_hhmm(start).unwrap_or(NaiveTime::MIN)),
             blocks: blocks
                 .query_map([n], |r| block_from_row(r, 0))?
                 .collect::<rusqlite::Result<_>>()?,
@@ -756,31 +819,22 @@ pub fn week_plan(conn: &Connection, day: Weekday) -> Result<Option<WeekPlan>> {
     Ok(week(conn)?.into_iter().find(|p| p.day == day))
 }
 
-/// Sets `day`'s plan for every week; no blocks leave the day without a plan. The start moves to
-/// the half hour and blocks to whole hours. Days already planned keep their blocks.
-pub fn save_week_day(
-    conn: &Connection,
-    day: Weekday,
-    start: NaiveTime,
-    blocks: &[Block],
-) -> Result<()> {
-    db::atomically(conn, || write_week_day(conn, day, start, blocks))
+/// Sets `day`'s plan for every week; no blocks leave the day without a plan. Lengths are
+/// rounded to whole hours. Days already planned keep their blocks.
+pub fn save_week_day(conn: &Connection, day: Weekday, blocks: &[Block]) -> Result<()> {
+    db::atomically(conn, || write_week_day(conn, day, blocks))
 }
 
-fn write_week_day(
-    conn: &Connection,
-    day: Weekday,
-    start: NaiveTime,
-    blocks: &[Block],
-) -> Result<()> {
+fn write_week_day(conn: &Connection, day: Weekday, blocks: &[Block]) -> Result<()> {
     let n = day.num_days_from_monday();
     conn.execute("DELETE FROM week_plans WHERE weekday = ?1", [n])?;
     if blocks.is_empty() {
         return Ok(());
     }
+    // `start` is from when each plan had its own; they all start with the day now.
     conn.execute(
-        "INSERT INTO week_plans (weekday, start) VALUES (?1, ?2)",
-        params![n, on_the_half_hour(start).format("%H:%M").to_string()],
+        "INSERT INTO week_plans (weekday, start) VALUES (?1, '')",
+        [n],
     )?;
     for (ord, b) in blocks.iter().enumerate() {
         let (kind, tk, tr, label, minutes) = block_params(b);
@@ -798,10 +852,9 @@ fn write_week_day(
 /// Gives each of `to` the same plan as `from`, or no plan when `from` has none.
 pub fn copy_week_day(conn: &Connection, from: Weekday, to: &[Weekday]) -> Result<()> {
     db::atomically(conn, || {
-        let plan = week_plan(conn, from)?;
-        let (start, blocks) = plan.map_or((NaiveTime::MIN, Vec::new()), |p| (p.start, p.blocks));
+        let blocks = week_plan(conn, from)?.map_or(Vec::new(), |p| p.blocks);
         for &day in to.iter().filter(|&&d| d != from) {
-            write_week_day(conn, day, start, &blocks)?;
+            write_week_day(conn, day, &blocks)?;
         }
         Ok(())
     })
@@ -809,19 +862,18 @@ pub fn copy_week_day(conn: &Connection, from: Weekday, to: &[Weekday]) -> Result
 
 /// Every template, by name.
 pub fn templates(conn: &Connection) -> Result<Vec<Template>> {
-    let mut stmt = conn.prepare("SELECT id, name, start FROM plan_templates ORDER BY name")?;
-    let heads: Vec<(i64, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let mut stmt = conn.prepare("SELECT id, name FROM plan_templates ORDER BY name")?;
+    let heads: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut blocks = conn.prepare(&format!(
         "SELECT {BLOCK_COLS} FROM plan_template_blocks WHERE template_id = ?1 ORDER BY ord"
     ))?;
     let mut out = Vec::new();
-    for (id, name, start) in heads {
+    for (id, name) in heads {
         out.push(Template {
             id,
             name,
-            start: on_the_half_hour(crate::config::parse_hhmm(&start).unwrap_or(NaiveTime::MIN)),
             blocks: blocks
                 .query_map([id], |r| block_from_row(r, 0))?
                 .collect::<rusqlite::Result<_>>()?,
@@ -838,12 +890,7 @@ pub fn template(conn: &Connection, id: i64) -> Result<Template> {
 }
 
 /// Keeps a plan as the template `name`, replacing the one of that name (case ignored).
-pub fn save_template(
-    conn: &Connection,
-    name: &str,
-    start: NaiveTime,
-    blocks: &[Block],
-) -> Result<()> {
+pub fn save_template(conn: &Connection, name: &str, blocks: &[Block]) -> Result<()> {
     let name = name.trim();
     if name.is_empty() {
         bail!("a template needs a name");
@@ -852,7 +899,6 @@ pub fn save_template(
         bail!("a template needs blocks");
     }
     db::atomically(conn, || {
-        let start = on_the_half_hour(start).format("%H:%M").to_string();
         let id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM plan_templates WHERE name = ?1",
@@ -863,8 +909,8 @@ pub fn save_template(
         let id = match id {
             Some(id) => {
                 conn.execute(
-                    "UPDATE plan_templates SET name = ?2, start = ?3 WHERE id = ?1",
-                    params![id, name, start],
+                    "UPDATE plan_templates SET name = ?2 WHERE id = ?1",
+                    params![id, name],
                 )?;
                 conn.execute(
                     "DELETE FROM plan_template_blocks WHERE template_id = ?1",
@@ -873,9 +919,10 @@ pub fn save_template(
                 id
             }
             None => {
+                // `start` is unused, as in `write_week_day`.
                 conn.execute(
-                    "INSERT INTO plan_templates (name, start) VALUES (?1, ?2)",
-                    params![name, start],
+                    "INSERT INTO plan_templates (name, start) VALUES (?1, '')",
+                    [name],
                 )?;
                 conn.last_insert_rowid()
             }
@@ -904,7 +951,7 @@ pub fn use_template_on(conn: &Connection, id: i64, days: &[Weekday]) -> Result<(
     db::atomically(conn, || {
         let t = template(conn, id)?;
         for &day in days {
-            write_week_day(conn, day, t.start, &t.blocks)?;
+            write_week_day(conn, day, &t.blocks)?;
         }
         Ok(())
     })
@@ -915,7 +962,7 @@ pub fn use_template_on(conn: &Connection, id: i64, days: &[Weekday]) -> Result<(
 pub fn use_template(conn: &Connection, cfg: &Config, date: NaiveDate, id: i64) -> Result<()> {
     db::atomically(conn, || {
         let t = template(conn, id)?;
-        set_day_blocks(conn, cfg, date, t.start, &t.blocks)
+        set_day_blocks(conn, cfg, date, &t.blocks)
     })
 }
 
@@ -1004,20 +1051,23 @@ fn write_day(conn: &Connection, plan: &DayPlan) -> Result<()> {
 fn from_week(p: &WeekPlan, date: NaiveDate, day_start: NaiveTime) -> DayPlan {
     DayPlan {
         date,
-        start: at(date, on_the_half_hour(p.start), day_start),
+        start: at(date, day_start, day_start),
         blocks: p.blocks.iter().cloned().map(DayBlock::new).collect(),
     }
 }
 
-/// Gives `date` a copy of its weekday's plan if it has no plan yet.
+/// Gives `date` a copy of its weekday's plan if it has no plan yet. A plan it has moves to the
+/// day's start when that changed, unless a block was already started.
 pub fn ensure_day(conn: &Connection, cfg: &Config, date: NaiveDate) -> Result<()> {
     db::atomically(conn, || {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM day_plans WHERE date = ?1)",
-            [date.to_string()],
-            |r| r.get(0),
-        )?;
-        if exists {
+        if let Some(plan) = day_plan(conn, date)? {
+            let start = start_of_day(Some(&plan), cfg, date);
+            if start != plan.start {
+                conn.execute(
+                    "UPDATE day_plans SET start = ?2 WHERE date = ?1",
+                    params![date.to_string(), start],
+                )?;
+            }
             return Ok(());
         }
         if let Some(p) = week_plan(conn, date.weekday())? {
@@ -1027,10 +1077,18 @@ pub fn ensure_day(conn: &Connection, cfg: &Config, date: NaiveDate) -> Result<()
     })
 }
 
-/// Whether `plan` is still `week`'s plan as it was given: the same start and blocks.
-fn follows(plan: &DayPlan, week: &WeekPlan, day_start: NaiveTime) -> bool {
-    plan.start == at(plan.date, on_the_half_hour(week.start), day_start)
-        && plan.blocks.iter().map(|b| &b.block).eq(&week.blocks)
+/// When `date`'s first block starts: with the study day. A day that had a block started keeps the
+/// times it has, so what was done stays in its block's time.
+fn start_of_day(plan: Option<&DayPlan>, cfg: &Config, date: NaiveDate) -> i64 {
+    match plan {
+        Some(p) if p.blocks.iter().any(|b| b.started_at.is_some()) => p.start,
+        _ => at(date, cfg.day_start(), cfg.day_start()),
+    }
+}
+
+/// Whether `plan` still has `week`'s blocks, as they were given.
+fn follows(plan: &DayPlan, week: &WeekPlan) -> bool {
+    plan.blocks.iter().map(|b| &b.block).eq(&week.blocks)
 }
 
 /// Runs `change`, which changes weekdays' plans, and makes `today` follow its weekday's new
@@ -1047,14 +1105,12 @@ pub fn change_week(
         let old = week_plan(conn, today.weekday())?;
         let followed = match (day_plan(conn, today)?, &old) {
             (None, _) => true,
-            (Some(plan), Some(old)) => follows(&plan, old, cfg.day_start()),
+            (Some(plan), Some(old)) => follows(&plan, old),
             (Some(_), None) => false,
         };
         change()?;
         match week_plan(conn, today.weekday())? {
-            Some(new) if followed => {
-                set_day_blocks(conn, cfg, today, new.start, &new.blocks)
-            }
+            Some(new) if followed => set_day_blocks(conn, cfg, today, &new.blocks),
             _ => Ok(()),
         }
     })
@@ -1067,7 +1123,7 @@ pub fn use_weekday(conn: &Connection, cfg: &Config, date: NaiveDate, day: Weekda
         let Some(p) = week_plan(conn, day)? else {
             bail!("{} has no plan", full_day_name(day));
         };
-        set_day_blocks(conn, cfg, date, p.start, &p.blocks)
+        set_day_blocks(conn, cfg, date, &p.blocks)
     })
 }
 
@@ -1083,7 +1139,6 @@ pub fn set_day_blocks(
     conn: &Connection,
     cfg: &Config,
     date: NaiveDate,
-    start: NaiveTime,
     blocks: &[Block],
 ) -> Result<()> {
     db::atomically(conn, || {
@@ -1094,7 +1149,7 @@ pub fn set_day_blocks(
         let old_blocks = old.as_ref().map(|p| p.blocks.as_slice()).unwrap_or(&[]);
         let plan = DayPlan {
             date,
-            start: at(date, on_the_half_hour(start), cfg.day_start()),
+            start: start_of_day(old.as_ref(), cfg, date),
             blocks: blocks
                 .iter()
                 .enumerate()
@@ -1258,7 +1313,7 @@ fn save_time_spent(conn: &Connection, date: NaiveDate, ord: usize) -> Result<()>
     let Some(end) = b.ended_at else {
         return Ok(());
     };
-    let total = b.logged_until(end);
+    let total = b.logged_until(schedule(&plan)[ord], end);
     if total > b.logged {
         log(conn, date, ord, total)?;
     }
@@ -1379,6 +1434,14 @@ mod tests {
         t("04:00")
     }
 
+    /// A day starting at `time`, and its first block with it.
+    fn starting(time: &str) -> Config {
+        Config {
+            day_starts_at: time.into(),
+            ..Config::default()
+        }
+    }
+
     fn hour(kind: Kind, target: Target) -> DayBlock {
         DayBlock::new(Block::new(kind, target, "", 60))
     }
@@ -1418,7 +1481,6 @@ mod tests {
         let night = at(date, t("00:30"), four());
         let evening = at(date, t("23:30"), four());
         assert_eq!(night - evening, 3600);
-        assert_eq!(on_the_half_hour(t("13:05")), t("13:30"));
     }
 
     #[test]
@@ -1438,7 +1500,8 @@ mod tests {
     #[test]
     fn a_late_start_gets_the_time_left_until_the_next_block() {
         let mut p = plan();
-        // tokio is due at 10:30; started at 10:44, so it has 46 minutes until 11:30.
+        // tokio is due at 10:30; started at 10:44, so it has 41 minutes until the break
+        // at 11:25.
         p.blocks[0].started_at = Some(ts(&p, "10:44"));
         let s = ts(&p, "10:44");
         let logs = Logs {
@@ -1451,8 +1514,8 @@ mod tests {
         let day = PlanDay::new(&p, &logs, four(), now);
         let b = &day.blocks[0];
         assert_eq!(b.state, State::Running);
-        assert_eq!((b.length(), b.done, b.late()), (46.0, 35.0, 14));
-        assert!(b.followed(), "35 of 46 minutes is over three quarters");
+        assert_eq!((b.length(), b.done, b.late()), (41.0, 35.0, 14));
+        assert!(b.followed(), "35 of 41 minutes is over three quarters");
         assert_eq!(b.left(now), 5);
         assert_eq!(b.left(ts(&p, "11:40")), -10);
 
@@ -1468,7 +1531,7 @@ mod tests {
     #[test]
     fn only_the_block_whose_time_it_is_starts() {
         let conn = crate::db::open_in_memory().unwrap();
-        let cfg = Config::default();
+        let cfg = starting("10:30");
         let date = d("2026-12-01");
         let blocks = vec![
             Block::new(Kind::Study, Target::Course("tokio".into()), "", 60),
@@ -1476,7 +1539,7 @@ mod tests {
             Block::new(Kind::Study, Target::Book(7), "", 60),
             Block::new(Kind::Work, Target::None, "Script", 60),
         ];
-        set_day_blocks(&conn, &cfg, date, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, date, &blocks).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
 
         // Before the plan, nothing can start.
@@ -1522,7 +1585,7 @@ mod tests {
         end_overdue(&conn, ts(&p, "15:00")).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
         assert_eq!(p.blocks[3].ended_at, Some(ts(&p, "14:30")));
-        assert_eq!(p.blocks[3].logged, 25);
+        assert_eq!(p.blocks[3].logged, 20, "25 minutes, 5 of them the break");
         assert!(start_next(&conn, &cfg, date, ts(&p, "15:00")).is_err());
     }
 
@@ -1595,32 +1658,34 @@ mod tests {
             Block::new(Kind::Study, Target::Course("tokio".into()), " Rust ", 60),
             Block::new(Kind::Free, Target::None, "Entertain", 100),
         ];
-        save_week_day(&conn, Weekday::Tue, t("10:00"), &blocks).unwrap();
-        save_week_day(&conn, Weekday::Sun, t("09:30"), &blocks[..1]).unwrap();
+        save_week_day(&conn, Weekday::Tue, &blocks).unwrap();
+        save_week_day(&conn, Weekday::Sun, &blocks[..1]).unwrap();
         let week = week(&conn).unwrap();
         let days: Vec<Weekday> = week.iter().map(|p| p.day).collect();
         assert_eq!(days, [Weekday::Sun, Weekday::Tue], "from Saturday");
         let tuesday = &week[1];
-        assert_eq!(tuesday.start, t("10:30"));
         assert_eq!(tuesday.blocks, stored(&blocks));
         assert_eq!(tuesday.blocks[0].label, "Rust");
         assert_eq!(tuesday.blocks[1].minutes, 120, "rounded to whole hours");
-        assert_eq!(tuesday.summary(), "10:30–13:30  ·  2 blocks  ·  3h");
+        assert_eq!(
+            tuesday.summary(t("05:15")),
+            "05:15–08:15  ·  2 blocks  ·  3h"
+        );
 
         ensure_day(&conn, &cfg, date).unwrap();
         let day = day_plan(&conn, date).unwrap().unwrap();
         assert_eq!(
             (day.blocks.len(), clock(day.start)),
-            (2, "10:30".to_owned())
+            (2, "04:00".to_owned())
         );
         // A day with a plan keeps it when its weekday's plan changes.
-        save_week_day(&conn, Weekday::Tue, t("08:30"), &blocks[..1]).unwrap();
+        save_week_day(&conn, Weekday::Tue, &blocks[..1]).unwrap();
         ensure_day(&conn, &cfg, date).unwrap();
         assert_eq!(day_plan(&conn, date).unwrap().unwrap().blocks.len(), 2);
         // Another weekday's plan, for today only.
         use_weekday(&conn, &cfg, date, Weekday::Sun).unwrap();
         let day = day_plan(&conn, date).unwrap().unwrap();
-        assert_eq!(clock(day.start), "09:30");
+        assert_eq!(day.blocks.len(), 1);
         assert!(use_weekday(&conn, &cfg, date, Weekday::Mon).is_err());
 
         // Without a plan for Wednesday, a new Wednesday has none.
@@ -1634,17 +1699,10 @@ mod tests {
             &[Weekday::Wed, Weekday::Thu, Weekday::Tue],
         )
         .unwrap();
-        save_week_day(&conn, Weekday::Tue, t("10:30"), &[]).unwrap();
+        save_week_day(&conn, Weekday::Tue, &[]).unwrap();
         let week = super::week(&conn).unwrap();
-        let days: Vec<(Weekday, NaiveTime)> = week.iter().map(|p| (p.day, p.start)).collect();
-        assert_eq!(
-            days,
-            [
-                (Weekday::Sun, t("09:30")),
-                (Weekday::Wed, t("08:30")),
-                (Weekday::Thu, t("08:30"))
-            ]
-        );
+        let days: Vec<Weekday> = week.iter().map(|p| p.day).collect();
+        assert_eq!(days, [Weekday::Sun, Weekday::Wed, Weekday::Thu]);
         // Copying a day without a plan clears the others.
         copy_week_day(&conn, Weekday::Mon, &[Weekday::Wed]).unwrap();
         assert!(week_plan(&conn, Weekday::Wed).unwrap().is_none());
@@ -1658,45 +1716,35 @@ mod tests {
             Block::new(Kind::Free, Target::None, "Fajr", 60),
             Block::new(Kind::Work, Target::None, " CodeCrafters ", 90),
         ];
-        assert!(save_template(&conn, "  ", t("04:30"), &blocks).is_err());
-        assert!(save_template(&conn, "Empty", t("04:30"), &[]).is_err());
-        save_template(&conn, "Default day", t("04:10"), &blocks).unwrap();
-        save_template(&conn, "Away", t("09:30"), &blocks[..1]).unwrap();
+        assert!(save_template(&conn, "  ", &blocks).is_err());
+        assert!(save_template(&conn, "Empty", &[]).is_err());
+        save_template(&conn, "Default day", &blocks).unwrap();
+        save_template(&conn, "Away", &blocks[..1]).unwrap();
         let all = templates(&conn).unwrap();
         let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["Away", "Default day"]);
         let default = &all[1];
-        assert_eq!(default.start, t("04:30"));
         assert_eq!(default.blocks, stored(&blocks));
-        assert_eq!(default.summary(), "04:30–07:30  ·  2 blocks  ·  3h");
+        assert_eq!(default.summary(four()), "04:00–07:00  ·  2 blocks  ·  3h");
 
         // The same name, in other case, replaces it and keeps its id.
-        save_template(&conn, "default DAY", t("05:30"), &blocks[..1]).unwrap();
+        save_template(&conn, "default DAY", &blocks[..1]).unwrap();
         let again = template(&conn, default.id).unwrap();
-        assert_eq!(
-            (again.name.as_str(), again.start),
-            ("default DAY", t("05:30"))
-        );
+        assert_eq!(again.name, "default DAY");
         assert_eq!(again.blocks.len(), 1);
         assert_eq!(templates(&conn).unwrap().len(), 2);
 
         use_template_on(&conn, default.id, &[Weekday::Sun, Weekday::Mon]).unwrap();
         let week = super::week(&conn).unwrap();
-        let days: Vec<(Weekday, NaiveTime, usize)> = week
-            .iter()
-            .map(|p| (p.day, p.start, p.blocks.len()))
-            .collect();
-        assert_eq!(
-            days,
-            [(Weekday::Sun, t("05:30"), 1), (Weekday::Mon, t("05:30"), 1)]
-        );
+        let days: Vec<(Weekday, usize)> = week.iter().map(|p| (p.day, p.blocks.len())).collect();
+        assert_eq!(days, [(Weekday::Sun, 1), (Weekday::Mon, 1)]);
 
         let date = d("2026-12-01");
         use_template(&conn, &cfg, date, all[0].id).unwrap();
         let day = day_plan(&conn, date).unwrap().unwrap();
         assert_eq!(
             (clock(day.start), day.blocks.len()),
-            ("09:30".to_owned(), 1)
+            ("04:00".to_owned(), 1)
         );
 
         // Deleting a template leaves the days it was put on alone.
@@ -1710,18 +1758,18 @@ mod tests {
     #[test]
     fn editing_a_day_keeps_what_happened_to_blocks_that_stayed() {
         let conn = crate::db::open_in_memory().unwrap();
-        let cfg = Config::default();
+        let cfg = starting("10:30");
         let date = d("2026-12-01");
         let blocks = vec![
             Block::new(Kind::Study, Target::Course("tokio".into()), "", 60),
             Block::new(Kind::Free, Target::None, "Entertain", 120),
         ];
-        set_day_blocks(&conn, &cfg, date, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, date, &blocks).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
         start(&conn, date, 0, ts(&p, "10:40")).unwrap();
         let mut edited = blocks.clone();
         edited[1].minutes = 60;
-        set_day_blocks(&conn, &cfg, date, t("10:30"), &edited).unwrap();
+        set_day_blocks(&conn, &cfg, date, &edited).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
         assert_eq!(p.blocks[0].started_at, Some(ts(&p, "10:40")));
         assert_eq!(p.blocks[1].block.minutes, 60);
@@ -1730,64 +1778,94 @@ mod tests {
     #[test]
     fn today_follows_its_weekday_until_changed_on_its_own() {
         let conn = crate::db::open_in_memory().unwrap();
-        let cfg = Config::default();
+        let cfg = starting("10:30");
         // 2026-12-01 is a Tuesday.
         let today = d("2026-12-01");
         let blocks = vec![
             Block::new(Kind::Study, Target::Course("tokio".into()), "", 60),
             Block::new(Kind::Free, Target::None, "Entertain", 120),
         ];
-        let save = |start: &str, blocks: &[Block]| {
+        let save = |blocks: &[Block]| {
             change_week(&conn, &cfg, today, || {
-                save_week_day(&conn, Weekday::Tue, t(start), blocks)
+                save_week_day(&conn, Weekday::Tue, blocks)
             })
             .unwrap();
         };
-        let today_blocks = || {
-            let p = day_plan(&conn, today).unwrap().unwrap();
-            (clock(p.start), p.blocks)
-        };
+        let today_blocks = || day_plan(&conn, today).unwrap().unwrap().blocks;
 
         // A today without a plan gets its weekday's.
-        save("10:00", &blocks);
-        assert_eq!(today_blocks().1.len(), 2);
+        save(&blocks);
+        assert_eq!(today_blocks().len(), 2);
         // It follows the weekday's changes, and a block that stayed keeps what happened to it.
         let p = day_plan(&conn, today).unwrap().unwrap();
         start(&conn, today, 0, ts(&p, "10:40")).unwrap();
         let mut edited = blocks.clone();
         edited[1].minutes = 60;
-        save("10:00", &edited);
-        let (_, b) = today_blocks();
+        save(&edited);
+        let b = today_blocks();
         assert_eq!(b[1].block.minutes, 60);
         assert_eq!(b[0].started_at, Some(ts(&p, "10:40")));
-        save("08:00", &edited);
-        assert_eq!(today_blocks().0, "08:30");
         // Another weekday's plan leaves it alone.
         change_week(&conn, &cfg, today, || {
-            save_week_day(&conn, Weekday::Wed, t("12:00"), &blocks[..1])
+            save_week_day(&conn, Weekday::Wed, &blocks[..1])
         })
         .unwrap();
-        assert_eq!(today_blocks().0, "08:30");
+        assert_eq!(today_blocks().len(), 2);
 
         // A today changed on its own keeps its blocks.
-        set_day_blocks(&conn, &cfg, today, t("09:00"), &blocks[..1]).unwrap();
-        save("08:00", &blocks);
-        assert_eq!(today_blocks().1.len(), 1);
+        set_day_blocks(&conn, &cfg, today, &blocks[..1]).unwrap();
+        save(&blocks);
+        assert_eq!(today_blocks().len(), 1);
         // Until it takes its weekday's plan again.
         use_weekday(&conn, &cfg, today, Weekday::Tue).unwrap();
-        save("08:00", &edited);
-        assert_eq!(today_blocks().1[1].block.minutes, 60);
+        save(&edited);
+        assert_eq!(today_blocks()[1].block.minutes, 60);
 
         // Clearing the weekday's plan leaves today its blocks.
-        save("08:00", &[]);
-        assert_eq!(today_blocks().1.len(), 2);
+        save(&[]);
+        assert_eq!(today_blocks().len(), 2);
+    }
+
+    #[test]
+    fn the_first_block_starts_with_the_day() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let today = d("2026-12-01");
+        let blocks = vec![Block::new(Kind::Study, Target::None, "", 60); 2];
+        save_week_day(&conn, Weekday::Tue, &blocks).unwrap();
+        let starts = || {
+            let p = day_plan(&conn, today).unwrap().unwrap();
+            schedule(&p)
+                .iter()
+                .map(|s| clock(s.start))
+                .collect::<Vec<_>>()
+        };
+        ensure_day(&conn, &starting("05:00"), today).unwrap();
+        assert_eq!(starts(), ["05:00", "06:00"]);
+        // Changing when the day starts moves a day nothing was started on, once.
+        ensure_day(&conn, &starting("06:15"), today).unwrap();
+        assert_eq!(starts(), ["06:15", "07:15"]);
+        let changes = conn.total_changes();
+        ensure_day(&conn, &starting("06:15"), today).unwrap();
+        assert_eq!(conn.total_changes(), changes);
+
+        // Once a block was started, the day keeps its times, even when its blocks change.
+        let now = at(today, t("06:20"), t("06:15"));
+        start(&conn, today, 0, now).unwrap();
+        ensure_day(&conn, &starting("05:00"), today).unwrap();
+        set_day_blocks(&conn, &starting("05:00"), today, &blocks[..1]).unwrap();
+        assert_eq!(starts(), ["06:15"]);
+        // The next one starts with the day again.
+        let next = d("2026-12-08");
+        ensure_day(&conn, &starting("05:00"), next).unwrap();
+        let p = day_plan(&conn, next).unwrap().unwrap();
+        assert_eq!(p.start, at(next, t("05:00"), t("05:00")));
     }
 
     #[test]
     fn ending_a_block_logged_by_hand_saves_its_time() {
         use crate::habits::{self, Unit};
         let conn = crate::db::open_in_memory().unwrap();
-        let cfg = Config::default();
+        let cfg = starting("10:30");
         let date = d("2026-12-01");
         let edit = habits::add(&conn, "Video editing", Unit::Minutes, 120, date).unwrap();
         let blocks = vec![
@@ -1796,7 +1874,7 @@ mod tests {
             Block::new(Kind::Work, Target::None, "Emails", 60),
             Block::new(Kind::Study, Target::Book(7), "", 60),
         ];
-        set_day_blocks(&conn, &cfg, date, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, date, &blocks).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
 
         // Editing from 10:40 to 11:25, then Entertain from 11:40 until 12:30.
@@ -1816,25 +1894,25 @@ mod tests {
 
         // Left running, a habit block is saved when its time is over.
         let next = d("2026-12-02");
-        set_day_blocks(&conn, &cfg, next, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, next, &blocks).unwrap();
         let p = day_plan(&conn, next).unwrap().unwrap();
         start(&conn, next, 0, ts(&p, "10:40")).unwrap();
         end_overdue(&conn, ts(&p, "12:00")).unwrap();
         let p = day_plan(&conn, next).unwrap().unwrap();
-        assert_eq!(p.blocks[0].logged, 50);
+        assert_eq!(p.blocks[0].logged, 45);
         assert_eq!(p.blocks[0].ended_at, Some(ts(&p, "11:30")));
-        assert!(habits::daily(&conn).unwrap().contains(&(next, edit, 50)));
+        assert!(habits::daily(&conn).unwrap().contains(&(next, edit, 45)));
     }
 
     #[test]
     fn logging_a_habit_block_updates_the_habit() {
         use crate::habits::{self, Unit};
         let conn = crate::db::open_in_memory().unwrap();
-        let cfg = Config::default();
+        let cfg = starting("22:30");
         let date = d("2026-12-01");
         let edit = habits::add(&conn, "Video editing", Unit::Minutes, 120, date).unwrap();
         let blocks = vec![Block::new(Kind::Work, Target::Habit(edit), "", 60)];
-        set_day_blocks(&conn, &cfg, date, t("22:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, date, &blocks).unwrap();
         habits::set_amount(&conn, edit, date, 20).unwrap();
         log(&conn, date, 0, 60).unwrap();
         log(&conn, date, 0, 50).unwrap();
@@ -1851,11 +1929,11 @@ mod tests {
     fn processes_changing_a_day_at_once_never_lose_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("patrak.db");
-        let cfg = Config::default();
+        let cfg = starting("10:30");
         let date = d("2026-12-01");
         let conn = db::open(&path).unwrap();
         let blocks = vec![Block::new(Kind::Study, Target::None, "", 60); 15];
-        set_day_blocks(&conn, &cfg, date, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &cfg, date, &blocks).unwrap();
         std::thread::scope(|s| {
             for ord in 0..3 {
                 let path = &path;
@@ -1879,23 +1957,23 @@ mod tests {
         let at_time = |p: &DayPlan, time| {
             PlanDay::new(p, &Logs::default(), four(), ts(p, time)).blocks[3].clone()
         };
-        // A habit block, 13:30–14:30, started 10 minutes late: followed after 38 of its 50
-        // minutes, but the bar measures all 60.
+        // A habit block, 13:30–14:30, started 10 minutes late: followed after 34 of its 45
+        // minutes before the break, but the bar measures all 55.
         p.blocks[3].started_at = Some(ts(&p, "13:40"));
         let b = at_time(&p, "14:00");
         assert_eq!(
             (b.done, b.planned_minutes(), b.followed()),
-            (20.0, 60, false)
+            (20.0, 55, false)
         );
-        assert!((b.progress() - 20.0 / 60.0).abs() < 1e-9);
-        let b = at_time(&p, "14:17");
+        assert!((b.progress() - 20.0 / 55.0).abs() < 1e-9);
+        let b = at_time(&p, "14:13");
         assert!(!b.followed());
-        let b = at_time(&p, "14:18");
+        let b = at_time(&p, "14:14");
         assert!(b.followed() && !b.complete());
-        assert!((b.progress() - 38.0 / 60.0).abs() < 1e-9);
+        assert!((b.progress() - 34.0 / 55.0).abs() < 1e-9);
         let b = at_time(&p, "14:30");
         assert!(b.followed() && !b.complete());
-        assert!((b.progress() - 50.0 / 60.0).abs() < 1e-9);
+        assert!((b.progress() - 45.0 / 55.0).abs() < 1e-9);
         // Once ended, what was saved counts.
         p.blocks[3].ended_at = Some(ts(&p, "14:18"));
         p.blocks[3].logged = 38;
@@ -1907,11 +1985,83 @@ mod tests {
     }
 
     #[test]
+    fn each_hour_ends_with_a_break_at_a_fixed_time() {
+        let mut p = plan();
+        p.blocks = vec![
+            DayBlock::new(Block::new(
+                Kind::Study,
+                Target::Course("tokio".into()),
+                "",
+                120,
+            )),
+            DayBlock::new(Block::new(Kind::Free, Target::None, "", 60)),
+            DayBlock::new(Block::new(Kind::Work, Target::None, "", 120)),
+        ];
+        let clocks = |b: Option<Slot>| b.map(|b| (clock(b.start), clock(b.end)));
+        let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+        let block = |p: &DayPlan, ord: usize, time: &str| {
+            PlanDay::new(p, &Logs::default(), four(), ts(p, time)).blocks[ord].clone()
+        };
+
+        // Not started: no breaks.
+        assert_eq!(block(&p, 0, "11:27").on_break(ts(&p, "11:27")), None);
+
+        // Started late, the breaks stay at 11:25 and 12:25.
+        p.blocks[0].started_at = Some(ts(&p, "10:50"));
+        let b = block(&p, 0, "11:24");
+        assert_eq!(b.on_break(ts(&p, "11:24")), None);
+        assert_eq!(
+            clocks(b.next_break(ts(&p, "11:24"))),
+            pair("11:25", "11:30")
+        );
+        let b = block(&p, 0, "11:25");
+        assert_eq!(clocks(b.on_break(ts(&p, "11:25"))), pair("11:25", "11:30"));
+        let b = block(&p, 0, "11:30");
+        assert_eq!(b.on_break(ts(&p, "11:30")), None);
+        assert!(b.back_from_break(ts(&p, "11:30")).is_some());
+        assert!(b.back_from_break(ts(&p, "11:35")).is_none());
+        assert_eq!(
+            clocks(b.next_break(ts(&p, "11:30"))),
+            pair("12:25", "12:30")
+        );
+        assert_eq!((b.planned_minutes(), b.length()), (110, 90.0));
+        // Started after the first break, it didn't come back from it.
+        p.blocks[0].started_at = Some(ts(&p, "11:31"));
+        let b = block(&p, 0, "11:32");
+        assert!(b.back_from_break(ts(&p, "11:32")).is_none());
+
+        // Watching through a break never counts for more than the whole block.
+        p.blocks[0].started_at = Some(ts(&p, "10:30"));
+        let s = ts(&p, "10:30");
+        let logs = Logs {
+            watch: (1..=120)
+                .map(|m| (s + m * 60, "tokio".to_owned(), 60.0))
+                .collect(),
+            ..Logs::default()
+        };
+        let day = PlanDay::new(&p, &logs, four(), ts(&p, "12:30"));
+        assert_eq!(day.blocks[0].done, 110.0);
+        assert!(day.blocks[0].complete());
+
+        // Free time has no breaks.
+        p.blocks[1].started_at = Some(ts(&p, "12:30"));
+        let b = block(&p, 1, "13:27");
+        assert_eq!(b.on_break(ts(&p, "13:27")), None);
+        assert_eq!(b.planned_minutes(), 60);
+
+        // Time logged by itself stands still during a break.
+        p.blocks[2].started_at = Some(ts(&p, "13:30"));
+        assert_eq!(block(&p, 2, "14:25").done, 55.0);
+        assert_eq!(block(&p, 2, "14:30").done, 55.0);
+        assert_eq!(block(&p, 2, "14:40").done, 65.0);
+    }
+
+    #[test]
     fn a_block_still_in_its_time_is_not_rewritten() {
         let conn = db::open_in_memory().unwrap();
         let date = d("2026-12-01");
         let blocks = vec![Block::new(Kind::Study, Target::None, "", 60); 2];
-        set_day_blocks(&conn, &Config::default(), date, t("10:30"), &blocks).unwrap();
+        set_day_blocks(&conn, &starting("10:30"), date, &blocks).unwrap();
         let p = day_plan(&conn, date).unwrap().unwrap();
         start(&conn, date, 0, ts(&p, "10:40")).unwrap();
         let changes = conn.total_changes();

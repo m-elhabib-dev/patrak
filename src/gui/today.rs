@@ -5,6 +5,7 @@ use super::widgets::{
     progress, row, section, section_with, value_label,
 };
 use super::{Act, Action};
+use crate::plan_cli::break_text;
 use adw::prelude::*;
 use patrak::dayplan::{Target, clock};
 use patrak::db::Kind;
@@ -203,6 +204,9 @@ impl TodayPage {
                 } else {
                     format!("{} min past {}", -left, clock(b.slot.end))
                 };
+                if let Some(text) = break_text(b, now) {
+                    subtitle.push_str(&format!("  ·  {text}"));
+                }
                 if let Some(next) = day.blocks.get(b.ord + 1) {
                     subtitle.push_str(&format!(
                         "  ·  then {}",

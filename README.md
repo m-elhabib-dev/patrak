@@ -122,8 +122,7 @@ Split the day into hour blocks of study, work and free time on the **Plan** page
 hour of a course, an hour off, an hour of a book, and so on, ending with two hours of video
 editing.
 
-- **Plans.** A plan is a reusable template: the hour its first block starts, the weekdays it's
-  for and a list of blocks. Make one with **New Plan** in the list button on the Plan page, and
+- **Plans.** A plan is a reusable template: the weekdays it's for and a list of blocks. Make one with **New Plan** in the list button on the Plan page, and
   pick its **Days**: one plan for Sunday to Thursday and a weekend plan for Friday and Saturday,
   say. Each new day starts with the plan for its weekday; a weekday belongs to one plan, so
   giving it to a plan takes it from the other. Pick another plan for today with **Use Today**,
@@ -133,19 +132,26 @@ editing.
   nothing. **Most needed** picks, when the block starts, a course with a deadline that still
   needs time today. Without one, it picks the course or book from the day's other blocks with
   the least time today.
-- **A fixed timetable.** Blocks start on the half hour (10:30, 11:30, …) and their times never
-  move. Times after midnight belong to the same day, until `day_starts_at`.
+- **A fixed timetable.** The first block starts when your day does: `day_starts_at`, or **Day and
+  first plan block start at** in Preferences. With 05:00, blocks start at 05:00, 06:00, 07:00, …
+  and their times never move. If you change it after starting a block, today keeps its times and
+  the new start is used from tomorrow.
+- **Breaks.** Each hour of a study or work block is 55 minutes of work and a 5-minute break. The
+  breaks are fixed too: always the last 5 minutes of each hour, however late the block started, so
+  a two-hour block has two. You get a notification when a break starts and when the block goes on
+  after it. Break minutes don't count in a block's time: an hour's block is measured out of 55
+  minutes, and time saved by itself leaves the breaks out. Free time has no breaks.
 - **One Start button.** Nothing starts by itself. When a block's time comes, you get a
   notification with a **Start** button, the bar shows it as due, and the Plan page's **Start**
   button starts it. Only the block whose time it is can start, and only once; starting it ends
   the one that was running.
 - **Starting late.** A block started late has until the next block's time. If tokio is due at
-  13:30 and you start it at 13:44, it has 46 minutes, until 14:30.
+  13:00 and you start it at 13:14, it has 46 minutes, until 14:00, the last 5 of them the break.
 - **Ending.** A block runs until its time is over at the latest, then stops by itself; the next
   one doesn't start until you press Start. **Stop** ends the running block early. A block that
   was started, even for a minute, is done and shows how long it ran.
 - **Skipped blocks.** A block whose time passed without being started is skipped. Finish a block
-  at 13:30 and come back at 15:25, and only the block of 14:30–15:30 can start; the ones in
+  at 13:00 and come back at 14:55, and only the block of 14:00–15:00 can start; the ones in
   between are skipped.
 - **Followed blocks.** A study or work block is followed when ¾ of its time went to what it's
   for:
@@ -155,9 +161,9 @@ editing.
   - a habit or nothing: the time it ran, saved by itself when it ends (`patrak plan done`
     changes it). A habit block also adds the minutes to the habit.
   A block that was never started isn't followed.
-- **Bars.** A study or work block's bar shows how much of its whole time in the timetable was
-  spent on it, and is green only when all of it was. A block started late can be followed with its
-  bar part full. The text next to it says the same, such as "36 of 120 min logged". A skipped
+- **Bars.** A study or work block's bar shows how much of its whole time in the timetable,
+  without breaks, was spent on it, and is green only when all of it was. A block started late can be followed with its
+  bar part full. The text next to it says the same, such as "36 of 110 min logged". A skipped
   block's bar is empty, and free time has none.
 - **The goal.** Following 80% of the day's study and work blocks meets the plan goal. Free time
   never counts. On a holiday the plan isn't a goal.
@@ -173,8 +179,8 @@ patrak plan templates
 
 ### Waybar
 
-`patrak bar` keeps printing the running block and its minutes left for a waybar `custom` module.
-It shows the next block to start, how late it is, and time past a block's end. When a block's
+`patrak bar` keeps printing the running block and its minutes left until the next break for a waybar
+`custom` module. During a break it shows the break's minutes left. It also shows the next block to start, how late it is, and time past a block's end. When a block's
 time comes, it sends a notification with a sound and a **Start** button. The bar syncs every
 minute, so book blocks see the time zathura is open even when the window is closed.
 
@@ -192,6 +198,7 @@ minute, so book blocks see the time zathura is open even when the window is clos
 Add `"custom/patrak"` to one of the module lists. The module's class can be styled with
 `#custom-patrak.study` and the like:
 - `study`, `work` or `free` while a block runs;
+- `break` during a break;
 - `due` when a block is waiting to be started;
 - `late` when the running block is past its time and the next one is due;
 - `waiting` before the first block.

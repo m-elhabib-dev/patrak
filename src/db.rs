@@ -1088,27 +1088,21 @@ mod tests {
         .unwrap();
         init(&conn).unwrap();
         let week = crate::dayplan::week(&conn).unwrap();
-        let days: Vec<(String, usize, String)> = week
+        let days: Vec<(String, usize)> = week
             .iter()
-            .map(|p| {
-                (
-                    crate::dayplan::day_name(p.day).to_owned(),
-                    p.blocks.len(),
-                    p.start.format("%H:%M").to_string(),
-                )
-            })
+            .map(|p| (crate::dayplan::day_name(p.day).to_owned(), p.blocks.len()))
             .collect();
-        let day = |name: &str, blocks, start: &str| (name.to_owned(), blocks, start.to_owned());
+        let day = |name: &str, blocks| (name.to_owned(), blocks);
         assert_eq!(
             days,
             [
-                day("Sat", 2, "10:30"),
-                day("Sun", 1, "09:30"),
-                day("Mon", 2, "10:30"),
-                day("Tue", 2, "10:30"),
-                day("Wed", 1, "09:30"),
-                day("Thu", 2, "10:30"),
-                day("Fri", 2, "10:30"),
+                day("Sat", 2),
+                day("Sun", 1),
+                day("Mon", 2),
+                day("Tue", 2),
+                day("Wed", 1),
+                day("Thu", 2),
+                day("Fri", 2),
             ]
         );
         assert_eq!(week[0].blocks[1].label, "Rest");

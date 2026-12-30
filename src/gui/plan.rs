@@ -12,7 +12,7 @@ use patrak::config;
 use patrak::dayplan::{BlockStatus, Kind, State, Target, clock, full_day_name};
 use patrak::progress::Snapshot;
 
-const RULES: &str = "Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. A study or work block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one, counted from when it started. Its bar shows how much of its whole time went to it.";
+const RULES: &str = "The first block starts when your day does, as set in Preferences. Blocks keep their times and never start by themselves. Start begins the block whose time it is and ends the one running. A block stops by itself when its time is over, and one whose time passed without starting is skipped. Each hour of a study or work block is 55 minutes and a 5-minute break, always the last 5 minutes of the hour; breaks aren’t counted in its time. The block counts as followed when ¾ of its time went to its course, book or project, or to it for habits and blocks without one, counted from when it started. Its bar shows how much of its whole time went to it.";
 
 pub struct PlanSection {
     /// Start or Stop, edit and the plans menu, for the page header.
@@ -223,7 +223,7 @@ impl PlanSection {
             } else {
                 full_day_name(plan.day).to_owned()
             };
-            let r = row(&title, &plan.summary());
+            let r = row(&title, &plan.summary(snap.day_start));
             let b = gtk::Button::builder()
                 .label("Use Today")
                 .valign(gtk::Align::Center)
@@ -239,7 +239,7 @@ impl PlanSection {
         for template in &snap.templates {
             let r = row(
                 &template.name,
-                &format!("Template  ·  {}", template.summary()),
+                &format!("Template  ·  {}", template.summary(snap.day_start)),
             );
             let b = gtk::Button::builder()
                 .label("Use Today")
